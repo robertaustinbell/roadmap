@@ -1,0 +1,88 @@
+diff --git a/.github/workflows/engine-release.yml b/.github/workflows/engine-release.yml
+index 6dd0e543f..709ca6364 100644
+--- a/.github/workflows/engine-release.yml
++++ b/.github/workflows/engine-release.yml
+@@ -113,7 +113,7 @@ jobs:
+           test "$(git rev-parse HEAD)" = "$SHA"
+           # Main moved: Deploy ships main's tip, which may not be this commit.
+           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+-          if ! git diff --quiet "$SHA" origin/main -- packages/health-core ios/engine ios/scripts ios/HealthRoadmap.xcodeproj/project.pbxproj package.json package-lock.json ':(glob)**/.npmrc' ':(glob)**/tsconfig*'; then
++          if ! git diff --quiet "$SHA" origin/main -- packages/health-core ios/engine ios/engine-floor.json ios/scripts ios/HealthRoadmap.xcodeproj/project.pbxproj package.json package-lock.json ':(glob)**/.npmrc' ':(glob)**/tsconfig*'; then
+             echo "::error::main moved since this Deploy; dispatch Engine release again"; exit 1
+           fi
+           bridge=$(sha256sum ios/engine/bridge-contract.json | cut -c1-16)
+@@ -189,7 +189,7 @@ jobs:
+         run: |
+           set -euo pipefail
+           [[ "$BUILT_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+-          if ! git diff --quiet "$BUILT_SHA" HEAD -- packages/health-core ios/engine ios/scripts ios/HealthRoadmap.xcodeproj/project.pbxproj package.json package-lock.json ':(glob)**/.npmrc' ':(glob)**/tsconfig*'; then
++          if ! git diff --quiet "$BUILT_SHA" HEAD -- packages/health-core ios/engine ios/engine-floor.json ios/scripts ios/HealthRoadmap.xcodeproj/project.pbxproj package.json package-lock.json ':(glob)**/.npmrc' ':(glob)**/tsconfig*'; then
+             echo "::error::main moved since this Deploy; dispatch Engine release again"; exit 1
+           fi
+   sign:
+@@ -221,7 +221,7 @@ jobs:
+         run: |
+           set -euo pipefail
+           [[ "$BUILT_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+-          if ! git diff --quiet "$BUILT_SHA" HEAD -- packages/health-core ios/engine ios/scripts ios/HealthRoadmap.xcodeproj/project.pbxproj package.json package-lock.json ':(glob)**/.npmrc' ':(glob)**/tsconfig*'; then
++          if ! git diff --quiet "$BUILT_SHA" HEAD -- packages/health-core ios/engine ios/engine-floor.json ios/scripts ios/HealthRoadmap.xcodeproj/project.pbxproj package.json package-lock.json ':(glob)**/.npmrc' ':(glob)**/tsconfig*'; then
+             echo "::error::main moved since this Deploy; dispatch Engine release again"; exit 1
+           fi
+       - name: Check the artifact again, and the floor on main (as sign-engine.mjs does)
+diff --git a/docs/git-workflow.md b/docs/git-workflow.md
+index ecd78eda2..9e8901aa8 100644
+--- a/docs/git-workflow.md
++++ b/docs/git-workflow.md
+@@ -161,7 +161,7 @@ signing cover both. Never merge an engine-path PR while a release waits at signi
+ **When an engine release is skipped**. Engine release starts only after a Deploy run that ended
+ success, so a red Deploy, even one whose deploy went live, releases nothing (its run shows as skipped). Its
+ verify step also refuses when main's engine inputs moved after the Deploy's commit: `packages/health-core`,
+-`ios/engine`, `ios/scripts`, the Xcode project file, `package.json`, `package-lock.json`, `.npmrc` and
++`ios/engine`, `ios/engine-floor.json`, `ios/scripts`, the Xcode project file, `package.json`, `package-lock.json`, `.npmrc` and
+ `tsconfig*` files (`.github/workflows/engine-release.yml`, "main moved since this Deploy"). In both cases run a
+ fresh Deploy, so the server and the engine ship from the same main. Read each job's conclusion
+ (`gh run view <id> --json jobs`) before reporting a release.
+diff --git a/ios/engine-updates.md b/ios/engine-updates.md
+index f0590b11b..a9b09bf6f 100644
+--- a/ios/engine-updates.md
++++ b/ios/engine-updates.md
+@@ -164,7 +164,7 @@ commits only the new files.
+   after any merged-PR Deploy.
+ - **Main moved.** A dispatched Deploy ships `main`'s tip, which may be newer than the
+   commit the event names. If the engine's inputs (health-core, `ios/engine`,
+-  `ios/scripts`, the Xcode project file, `package.json`, `package-lock.json`, any
++  `ios/engine-floor.json`, `ios/scripts`, the Xcode project file, `package.json`, `package-lock.json`, any
+   `.npmrc` or `tsconfig*`) differ between the two, `verify` fails: "main moved since
+   this Deploy; dispatch Engine release again". Do that. The sign job repeats the check
+   against `main` after your approval, before it signs.
+diff --git a/ios/scripts/engine-release-workflow.test.ts b/ios/scripts/engine-release-workflow.test.ts
+index 33853caac..27ddfe140 100644
+--- a/ios/scripts/engine-release-workflow.test.ts
++++ b/ios/scripts/engine-release-workflow.test.ts
+@@ -116,8 +116,8 @@ describe('engine-release workflow (US-25 AC18)', () => {
+     expect(v).toContain('git diff --quiet "$SHA" origin/main --');
+   });
+ 
+-  it('both main-moved checks cover every engine input', () => {
+-    const inputs = 'packages/health-core ios/engine ios/scripts ios/HealthRoadmap.xcodeproj/project.pbxproj package.json package-lock.json \':(glob)**/.npmrc\' \':(glob)**/tsconfig*\'';
++  it('every main-moved check covers every engine input', () => {
++    const inputs = 'packages/health-core ios/engine ios/engine-floor.json ios/scripts ios/HealthRoadmap.xcodeproj/project.pbxproj package.json package-lock.json \':(glob)**/.npmrc\' \':(glob)**/tsconfig*\'';
+     expect(runs('verify')).toContain(`git diff --quiet "$SHA" origin/main -- ${inputs}`);
+     expect(step('sign', 'Main has not moved')).toContain(`git diff --quiet "$BUILT_SHA" HEAD -- ${inputs}`);
+     expect(step('fresh', "This run's engine")).toContain(`git diff --quiet "$BUILT_SHA" HEAD -- ${inputs}`);
+@@ -127,6 +127,15 @@ describe('engine-release workflow (US-25 AC18)', () => {
+     expect(runs('fresh')).not.toContain('GITHUB_OUTPUT');
+   });
+ 
++  it('the three main-moved lists are the same list, and it holds the app-build floor', () => {
++    const lists = ['verify', 'fresh', 'sign'].map((job) => [...runs(job).matchAll(/git diff --quiet "\$\w+" \S+ -- (.*); then/g)].map((m) => m[1]));
++    expect(lists.map((l) => l.length)).toEqual([1, 1, 1]);
++    const [verify, fresh, sign] = lists.flat();
++    expect(fresh).toBe(verify);
++    expect(sign).toBe(verify);
++    expect(verify.split(' ')).toContain('ios/engine-floor.json');
++  });
++
+   it('the summary diffs from the commit the last release was built from, unfiltered and size-capped', () => {
+     const s = step('verify', 'What will be signed');
+     expect(s).toContain('git show "origin/main:ios/engine-release/bridge-$bridge/built-from"');
