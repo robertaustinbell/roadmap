@@ -20,7 +20,7 @@ git apply --check deploy-gate.patch && git apply deploy-gate.patch
 npx vitest run tests/deploy-ci-gate.test.ts tests/deploy-ci-proof.test.ts tests/deploy-pages-smoke-wait.test.ts tests/auto-ship-claim7.test.ts
 ```
 
-SHA-256 of the patch: `1fffbd1161780d5b2b70cd573d7b2e631639aafe273d609baaa12db957b56f12`
+SHA-256 of the patch: `3e9f37aa6431ade15665185f6e4ea1ce41ab865a42874082765cbbb2dafe5365`
 
 It applies to main at 02c161138, and there after `engine-floor.patch`, and after that patch with PRs 3331 and 3334.
 
