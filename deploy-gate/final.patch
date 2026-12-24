@@ -1,0 +1,810 @@
+diff --git a/.github/workflows/auto-ship.yml b/.github/workflows/auto-ship.yml
+index b668ca284..fbdbc6bec 100644
+--- a/.github/workflows/auto-ship.yml
++++ b/.github/workflows/auto-ship.yml
+@@ -10,7 +10,7 @@
+ # re-verifies (sha unchanged, still open, still 'auto-ship' and no 'hold') → if the branch is behind
+ # main, merges main into it via the API and re-runs 'test' on the new head
+ # (US-46 AC5; up to 3 rounds) → merges at that exact sha → dispatches pages.yml
+-# (AC15, AC16) and deploy.yml, which runs its own gate job (the
++# (AC15, AC16), ci.yml on main (US-64 AC51) and deploy.yml, which runs its own gate job (the
+ # 'production' environment itself has had no wait timer or reviewer since
+ # 2026-09-02). Total path to production ≈ 35 min, up to ~80 min when the
+ # branch is behind main, two veto emails.
+@@ -300,10 +300,14 @@ jobs:
+           # not hold the deploy; a failed or slow Pages run does, since
+           # pages-smoke waits for it, and so does a cancelled one that no newer
+           # Pages run on main replaced (AC16). pages_sha names the merge commit,
+-          # because main may move on before pages-smoke runs.
++          # because main may move on before Deploy is dispatched.
+           pages=""
+           gh workflow run pages.yml -R "${GITHUB_REPOSITORY}" --ref main \
+             || pages=" Dispatching pages.yml failed, so the Pages smoke checked the previous Pages build."
++          # CI too (US-64 AC51): Deploy refuses a commit with no green ci.yml run, and this merge started none.
++          ci=""
++          gh workflow run ci.yml -R "${GITHUB_REPOSITORY}" --ref main \
++            || ci=" Dispatching ci.yml failed, so Deploy will refuse this commit: run CI on main, then Deploy, by hand."
+           # Before the merge shows, merge_commit_sha is GitHub's test merge: use it only once merged.
+           # The merged state can lag the merge call: up to 3 reads, 2 s apart (US-46 AC16).
+           for i in 1 2 3; do
+@@ -314,4 +318,4 @@ jobs:
+           gh workflow run deploy.yml -R "${GITHUB_REPOSITORY}" --ref main -f surfaces=all -f pages_sha="${merge_sha}"
+           finished=1
+           gh issue close "${issue}" -R "${GITHUB_REPOSITORY}" \
+-            --comment "Merged ${HEAD_SHA} and dispatched deploy.yml (its notification email follows; it has no wait timer).${pages}"
++            --comment "Merged ${HEAD_SHA} and dispatched deploy.yml (its notification email follows; it has no wait timer).${pages}${ci}"
+diff --git a/.github/workflows/deploy.yml b/.github/workflows/deploy.yml
+index 02f83a861..e4cfff6b2 100644
+--- a/.github/workflows/deploy.yml
++++ b/.github/workflows/deploy.yml
+@@ -33,9 +33,9 @@ on:
+         default: all
+       pages_sha:
+         # auto-ship passes the commit it merged (US-46 AC15): main may have
+-        # moved on by the time pages-smoke runs, and then the tip's own Pages
+-        # run is waited on too. Empty = main's tip only.
+-        description: "Commit whose Pages run the Pages smoke waits for (empty = main's tip)"
++        # moved on by the time Deploy is dispatched, and then the dispatched
++        # commit's own Pages run is waited on too. Empty = that one only.
++        description: "Commit whose Pages run the Pages smoke waits for (empty = the dispatched commit)"
+         type: string
+         default: ""
+       run_tests:
+@@ -44,6 +44,12 @@ on:
+         description: "Run the full test suite even if CI already passed this commit"
+         type: boolean
+         default: false
++      override_ci:
++        # US-64 AC51: the ci-green job refuses a commit CI has not passed. Text here lets it through; the
++        # reason, who gave it and what CI said go into the run's log and the Deploying issue. The suite still runs.
++        description: "Deploy although CI is not green. Needs Brad's word: give it and the reason (empty = refuse)"
++        type: string
++        default: ""
+ # No pull_request trigger (GHSA-v69g-jc5m-3993, 2026-11-02): auto-ship and
+ # people deploy by dispatching on main. The labelled-merge path it replaced was
+ # unused. This file alone cannot keep the secrets on main (a branch runs its own
+@@ -70,7 +76,8 @@ jobs:
+       # Zero-click autonomy relies on a VISIBLE veto window: this issue is
+       # Brad's native-email notification that a deploy is pending. The
+       # 'production' environment has had no wait timer or reviewer since
+-      # 2026-09-02 — this gate job is the only check for manual deploys.
++      # 2026-09-02 — this gate job and ci-green are the only checks on who and
++      # what may deploy by hand.
+       # auto-ship's own 30-min wait step (not this environment) is the Tier 3
+       # veto window; the veto here is cancelling the run. verify-live closes
+       # the issue on success, and older ones a failed deploy left open (US-46
+@@ -128,8 +135,9 @@ jobs:
+   # the live Pages app in real WebKit. CAVEAT (why production live-verify still
+   # exists): Pages has no Shopify theme CSS and no Brad server — theme-CSS bugs
+   # and app-proxy paths only reproduce on the real stores.
++  # It starts after ci-green, so a refused deploy ends at once and stops holding merges (US-64 AC51).
+   pages-smoke:
+-    needs: gate
++    needs: [gate, ci-green]
+     runs-on: ubuntu-latest
+     # pages.yml now waits for CI on main before building (US-64 AC9), so the
+     # wait below allows 25 min: CI (~3-4) plus the Pages build, with queue room.
+@@ -137,11 +145,28 @@ jobs:
+     permissions:
+       contents: read
+       actions: read # the Pages run lookups
+-      issues: write # the missing-run comment on the gate's issue (US-46 AC16)
++      issues: write # comments on the gate's issue: a missing run (US-46 AC16), an override (US-64 AC51)
+     steps:
++      - name: Put an override on the Deploying issue, so Brad's email shows it
++        # US-64 AC51. In this job because it already may write issues and starts only once ci-green allows.
++        # NOTE is ci-green's one cleaned line. A failed write is warned about and does not hold the deploy.
++        if: needs.ci-green.outputs.override_note != ''
++        env:
++          GH_TOKEN: ${{ github.token }}
++          NOTE: ${{ needs.ci-green.outputs.override_note }}
++          NOTIFY_ISSUE: ${{ needs.gate.outputs.notify_issue }}
++        run: |
++          set -uo pipefail
++          for try in 1 2 3; do
++            timeout 30 gh issue comment "${NOTIFY_ISSUE}" -R "${GITHUB_REPOSITORY}" --body "@DrBradStanfield, ${NOTE} Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" && exit 0
++            [ "${try}" -eq 3 ] || sleep 5
++          done
++          msg="The override could not be written on the Deploying issue #${NOTIFY_ISSUE}, so no email shows it. The deploy goes on."
++          echo "::warning title=Override not on the Deploying issue::${msg}"
++          echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
+       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+         with:
+-          ref: main
++          ref: ${{ github.sha }} # the commit the deploy job ships, not main's tip (US-64 AC51)
+           persist-credentials: false # keeps the token out of .git/config (it is still in the runner's memory)
+       - name: Wait for the Pages deploy of this commit (if one was triggered)
+         env:
+@@ -153,8 +178,8 @@ jobs:
+           # US-46 AC15: auto-ship names the commit it merged and has just
+           # dispatched its Pages run, which takes a few seconds to list, so look
+           # for up to 2 minutes. A push's own Pages run lists at once: one look.
+-          # The deploy job ships main's tip, so when main has moved on past the
+-          # named commit, the tip's own Pages run is waited on too (one look).
++          # HEAD is the dispatched commit, the one the deploy job ships: when it is
++          # later than the named one, its own Pages run is waited on too (one look).
+           HEAD_SHA=$(git rev-parse HEAD)
+           SHA="${PAGES_SHA:-${HEAD_SHA}}"
+           [[ "${SHA}" =~ ^[0-9a-f]{40}$ ]] \
+@@ -179,7 +204,8 @@ jobs:
+           }
+           # wait_run ID: up to 25 minutes for the run to finish; fails the step unless it succeeded.
+           # US-46 AC16: pages.yml's concurrency cancels a pending run when a newer one queues, and
+-          # every Pages run builds main's tip, so a cancelled run hands over to a newer run on main.
++          # every Pages run builds main's tip, so a cancelled run hands over to a newer run on main
++          # (which may hold later commits too).
+           wait_run() {
+             for i in $(seq 1 150); do
+               status=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/$1" --jq '.status')
+@@ -207,7 +233,7 @@ jobs:
+             echo "::warning::No pages.yml run for ${SHA} after 12 looks (about 2 minutes) — smoking the existing Pages site."
+             # A ::warning:: reaches no one: say it on the deploy's notification issue (US-46 AC16).
+             if [ -n "${NOTIFY_ISSUE:-}" ]; then
+-              gh issue comment "${NOTIFY_ISSUE}" -R "${GITHUB_REPOSITORY}" --body "@DrBradStanfield, the Pages smoke found no pages.yml run for \`${SHA}\` after 12 looks (about 2 minutes); this alone does not stop the deploy. If main has moved on and its tip has a Pages run, the deploy waits for that run and stops unless it (or a newer run that replaces it) succeeds. Otherwise it smokes the Pages site as it stands, which may not hold this commit yet. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
++              gh issue comment "${NOTIFY_ISSUE}" -R "${GITHUB_REPOSITORY}" --body "@DrBradStanfield, the Pages smoke found no pages.yml run for \`${SHA}\` after 12 looks (about 2 minutes); this alone does not stop the deploy. If this Deploy ships a later commit that has a Pages run, the deploy waits for that run and stops unless it (or a newer run that replaces it) succeeds. Otherwise it smokes the Pages site as it stands, which may not hold this commit yet. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+                 || echo "::warning::Could not comment on the deploy notification issue #${NOTIFY_ISSUE}."
+             fi
+           else
+@@ -269,9 +295,9 @@ jobs:
+   # checks, test and all 12 unit shards green in its latest attempt. It never
+   # fails for "not proven": it leaves proven_sha empty and the deploy runs the
+   # suite as before. The deploy job skips its suite only when the commit it
+-  # checked out equals proven_sha, since main may move on meanwhile.
++  # checked out equals proven_sha.
+   ci-proof:
+-    needs: gate
++    needs: [gate, ci-green]
+     runs-on: ubuntu-latest
+     timeout-minutes: 30 # the 20-minute wait below, with room
+     permissions:
+@@ -328,13 +354,90 @@ jobs:
+           echo "CI push run ${id} passed every suite job on ${SHA}."
+           echo "proven_sha=${SHA}" >> "$GITHUB_OUTPUT"
+ 
++  # US-64 AC51 (Brad 2026-12-23: "Deploy refuses unless every CI check on that exact commit is green,
++  # with a stated override that is logged in the run"). The run that decides is ci.yml's newest push run
++  # on main for github.sha. Only when there is none (auto-ship merges with GITHUB_TOKEN, which starts no
++  # push run) does the newest manual run of ci.yml on main for that sha decide; auto-ship starts one.
++  # Green means the run succeeded with checks, test and all 12 unit shards green in its latest attempt.
++  # flake-watch is not asked for: it is skipped on most runs and never fails one. Nor are nightly runs,
++  # other workflows, or a review job, which runs on pull requests. This job only allows or refuses;
++  # ci-proof alone decides whether the suite is repeated.
++  ci-green:
++    needs: gate
++    runs-on: ubuntu-latest
++    timeout-minutes: 45 # the 20-minute wait below, with room for slow reads
++    permissions:
++      actions: read # ci.yml's runs and their jobs
++    outputs:
++      override_note: ${{ steps.check.outputs.override_note }}
++    steps:
++      - name: Refuse unless CI is green on this exact commit
++        id: check
++        env:
++          GH_TOKEN: ${{ github.token }}
++          OVERRIDE: ${{ inputs.override_ci }}
++        run: |
++          set -uo pipefail
++          SHA="${GITHUB_SHA}"
++          # The reason is typed text: one line, no control characters, 300 characters at most, and no backtick,
++          # so it cannot leave the code spans below, where GitHub reads no mention, link or markup.
++          reason=$(jq -rn --arg r "${OVERRIDE}" '$r | gsub("`"; "\u0027") | gsub("[\\p{C}\\p{Z}\\s]+"; " ")
++            | sub("^ "; "") | sub(" $"; "") | if length > 300 then .[0:300] + "…" else . end')
++          # refuse WHY: ends the job red, so the deploy job never starts, unless an override was stated.
++          refuse() {
++            if [ -n "${reason}" ]; then
++              msg="CI gate overridden by \`${GITHUB_TRIGGERING_ACTOR}\` for \`${SHA}\`. Reason: \`${reason}\`. What the gate found: \`$1\`."
++              echo "::warning title=CI gate overridden::${msg//\%/%25}"
++              echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
++              echo "override_note=${msg}" >> "$GITHUB_OUTPUT"
++              exit 0
++            fi
++            echo "::error title=Deploy refused::$1. Nothing was deployed. Get CI green on this commit and dispatch Deploy again. Shipping without green CI needs Brad's word for this commit; with it: gh workflow run deploy.yml --ref main -f override_ci=\"Brad's words, and why\""
++            exit 1
++          }
++          # read_api PATH: sets $answer; 3 tries of 30 s, then the gate refuses.
++          read_api() {
++            for try in 1 2 3; do
++              if answer=$(timeout 30 gh api "$1") && jq -e 'type == "object"' <<<"${answer}" >/dev/null 2>&1; then return 0; fi
++              [ "${try}" -eq 3 ] || sleep 5
++            done
++            refuse "GitHub could not be read ($1)"
++          }
++          # A run that lists but has not finished is waited for, 120 looks 10 s apart: Deploy is usually
++          # dispatched right after a merge, while CI runs. None after 6 looks is none. An override does not wait here;
++          # ci-proof still waits for a running push run, unless run_tests is set.
++          for i in $(seq 1 120); do
++            read_api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${SHA}&branch=main&per_page=100"
++            run=$(jq -r --arg sha "${SHA}" --arg repo "${GITHUB_REPOSITORY}" '[.workflow_runs[]
++              | select(.head_sha == $sha and .head_branch == "main" and .path == ".github/workflows/ci.yml"
++                and .head_repository.full_name == $repo)]
++              | (map(select(.event == "push")) | max_by(.id)) // (map(select(.event == "workflow_dispatch")) | max_by(.id)) // empty
++              | "\(.id)|\(.status)|\(.conclusion // "")|\(.event)"' <<<"${answer}") || refuse "the CI run list could not be parsed"
++            IFS='|' read -r id status conclusion event <<<"${run}"
++            [ "${status}" != completed ] || break
++            if [ -z "${run}" ]; then
++              { [ "${i}" -lt 6 ] && [ -z "${reason}" ]; } || refuse "CI has no push or manual run on main for ${SHA} (start one: gh workflow run ci.yml --ref main)"
++            else
++              { [ "${i}" -lt 120 ] && [ -z "${reason}" ]; } || refuse "CI's ${event} run ${id} for ${SHA} has not finished"
++            fi
++            sleep 10
++          done
++          [ "${conclusion}" = success ] || refuse "CI's ${event} run ${id} for ${SHA} ended '${conclusion}'"
++          read_api "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs?filter=latest&per_page=100"
++          missing=$(jq -r '[.jobs[] | select(.status == "completed" and .conclusion == "success") | .name] as $ok
++            | ["checks", "test", (range(1; 7) as $s | ("UTC", "America/Los_Angeles") | "unit (\($s), \(.))")]
++            | map(select(. as $n | any($ok[]; . == $n) | not)) | join(", ")' <<<"${answer}") \
++            || refuse "the jobs of CI run ${id} could not be parsed"
++          [ -z "${missing}" ] || refuse "CI run ${id} has these checks missing or not green: ${missing}"
++          echo "CI's ${event} run ${id} is green on ${SHA}, every required check."
++
+   deploy:
+-    needs: [gate, pages-smoke, ci-proof]
++    needs: [gate, pages-smoke, ci-proof, ci-green]
+     runs-on: ubuntu-latest
+     timeout-minutes: 45
+     # Deploy credentials live in the 'production' environment. It has had no
+-    # wait timer or required reviewer since 2026-09-02 — the gate job above is
+-    # the only check for manual deploys (auto-ship's own 30-min wait step is
++    # wait timer or required reviewer since 2026-09-02 — the gate and
++    # ci-green jobs above are the only checks on who and what may deploy by hand (auto-ship's own 30-min wait step is
+     # the Tier 3 veto window, separate from this environment).
+     environment: production
+     # The token needs only the checkout; the credentials are the secrets below.
+@@ -343,7 +446,15 @@ jobs:
+     steps:
+       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+         with:
+-          ref: main # always deploy main tip — never a PR snapshot
++          ref: ${{ github.sha }} # the commit ci-green checked, main's tip at the dispatch (US-64 AC51)
++
++      - name: Guard — a re-run ships only main's tip
++        # A re-run keeps its first dispatch's commit, so an old Deploy run would put old code back.
++        if: github.run_attempt != '1'
++        run: |
++          tip=$(git ls-remote origin refs/heads/main | cut -f1)
++          [ "${tip}" = "${GITHUB_SHA}" ] \
++            || { echo "::error::Main is at '${tip}', this run at ${GITHUB_SHA}: dispatch a new Deploy instead of re-running this one."; exit 1; }
+ 
+       - name: Guard — products.md must be a real file (not a symlink)
+         run: |
+@@ -362,7 +473,7 @@ jobs:
+ 
+       - name: Skip the suite only if CI passed this exact commit
+         # US-64 AC45: ci-proof names the commit whose push CI run passed; this
+-        # run deploys main's tip as checked out above. Anything else, an empty
++        # run deploys the commit checked out above. Anything else, an empty
+         # proof included, leaves skip unset and the suite runs.
+         id: suite
+         env:
+@@ -502,7 +613,7 @@ jobs:
+     steps:
+       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+         with:
+-          ref: main
++          ref: ${{ github.sha }} # the check that belongs to the code just shipped (US-64 AC51)
+       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+         with:
+           node-version: 22
+diff --git a/.github/workflows/engine-release.yml b/.github/workflows/engine-release.yml
+index 709ca6364..998f21b4d 100644
+--- a/.github/workflows/engine-release.yml
++++ b/.github/workflows/engine-release.yml
+@@ -111,7 +111,7 @@ jobs:
+           set -euo pipefail
+           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+           test "$(git rev-parse HEAD)" = "$SHA"
+-          # Main moved: Deploy ships main's tip, which may not be this commit.
++          # Main may have moved since: Deploy ships the commit it was dispatched on, not main's newer tip.
+           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+           if ! git diff --quiet "$SHA" origin/main -- packages/health-core ios/engine ios/engine-floor.json ios/scripts ios/HealthRoadmap.xcodeproj/project.pbxproj package.json package-lock.json ':(glob)**/.npmrc' ':(glob)**/tsconfig*'; then
+             echo "::error::main moved since this Deploy; dispatch Engine release again"; exit 1
+diff --git a/docs/deploy-runbook.md b/docs/deploy-runbook.md
+index c87fbf4eb..76426f5ec 100644
+--- a/docs/deploy-runbook.md
++++ b/docs/deploy-runbook.md
+@@ -7,21 +7,24 @@
+ ### Deploy Workflow
+ 
+ **Preferred path (since 2026-08-10): the CI pipeline.** `.github/workflows/deploy.yml`
+-runs the whole sequence below deterministically — gate → GitHub Pages WebKit smoke →
++runs the whole sequence below deterministically — gate → CI check (US-64 AC51) → GitHub Pages WebKit smoke →
+ full test suite (in America/Los_Angeles; PRs test in UTC only; skipped when ci.yml's push run on main already passed the exact commit being deployed, every suite job green, US-64 AC45; the `run_tests` input forces it) → typecheck:all (skipped with the suite, since that CI run's `checks` job ran it on the same commit, US-64 AC49) → builds → Sentry maps → Shopify deploy ×2 → Fly deploy ×2
+ (`--strategy canary`) → health gates → live WebKit verify of both stores' tool pages (US-46 AC22) — with all deploy
+ credentials in GitHub Actions secrets (proven end-to-end: run 31332275404,
+ fly-only, shipped v396/v30). Trigger: Actions → Deploy → Run workflow (choose
+-surfaces; main's CI must be green first: it is the only UTC run of a merged
+-tree), or by auto-ship, which dispatches it on `main` after its own
++surfaces; the run refuses unless CI is green on that exact commit, waiting up to
++20 minutes for a run in progress, and nothing else starts until it allows; to ship
++anyway you need Brad's word for that commit: put it and the reason in `override_ci`,
++which the run logs and comments on the Deploying issue, US-64 AC51; a failed Pages
++build of that commit still stops it, US-46 AC15), or by auto-ship, which dispatches it on `main` after its own
+ reviewer, green checks and 30-minute veto window, for a PR labelled `auto-ship` (US-46 AC21) (the Tier 3 loop pipeline,
+ docs/loops/deploy-pipeline-proposal.md). There is no PR-merge trigger since
+-2026-11-02 (US-46 AC13). **The gate is the only check in this workflow:** it
++2026-11-02 (US-46 AC13). **The gate and the CI check are the only checks on who and what may deploy by hand:** the gate
+ runs only for a dispatch on `refs/heads/main`, and the `production`
+ environment admits `main` only. Once it passes the deploy runs with no pause: the `production`
+ environment lost its 30-minute wait timer on 2026-09-02 by owner decision, and
+ has no required reviewer either. The notification issue is a heads-up, not a
+-veto; to stop a deploy, cancel the run. CI ships the exact main-tip commit.
++veto; to stop a deploy, cancel the run. CI ships the commit it was dispatched on, main's tip at that moment; a commit pushed later needs its own Deploy, and a re-run is refused once main has moved.
+ Two traps: `tsx` is pinned to `4.23.13` (do not float it), and the gate trims
+ output with `sed -n`, never `head`. The manual
+ sequence below remains valid for local/emergency use. The main session may run
+diff --git a/docs/git-contributor-batches.md b/docs/git-contributor-batches.md
+index c06f871b5..662cfc752 100644
+--- a/docs/git-contributor-batches.md
++++ b/docs/git-contributor-batches.md
+@@ -65,8 +65,8 @@ and Brad merges them. In batches:
+ 5. **One CI run, one merge.** Wait for CI, merge with `--match-head-commit`. A batch with Swift starts its
+    simulator suite only after the batch PR's `ios-compile` is green on that head. Fix a compile failure in the member's
+    branch, or as a "Batch NN:" commit when it is a pure cross-PR mismatch. The batch ships with the next
+-   checkpoint's Deploy, which starts only after any running Deploy finishes (deploy.yml's later jobs check out
+-   main by name). If CI fails, find the PR by halves (rebuild the batch without half, re-run) rather than re-running
++   checkpoint's Deploy, which starts only after any running Deploy finishes (deploy.yml runs one at a time).
++   If CI fails, find the PR by halves (rebuild the batch without half, re-run) rather than re-running
+    each PR alone.
+ 6. **Our own held PRs batch too**. When held PRs conflict with each other only in a shared
+    ledger file, build one batch PR rather than merging them one by one. A batch that includes Swift gets one
+diff --git a/docs/git-guards.md b/docs/git-guards.md
+index dd2b3873f..a08920e5f 100644
+--- a/docs/git-guards.md
++++ b/docs/git-guards.md
+@@ -18,7 +18,7 @@
+ | Broad-test guard | `.claude/hooks/broad-test-guard.cjs` (PreToolUse Bash) | Refuses `npm test`, `npm run test:all` and the other whole-suite scripts, `vitest related`, and vitest with no file argument; run only the test files you touched, CI runs the rest. `ALLOW_BROAD_TESTS=<reason>` lets one through; off in CI and outside macOS (cloud sessions); best effort, the simulator guard's parser (US-71 AC10) |
+ | File-size ratchet | `scripts/file-size-ratchet.test.ts`, `scripts/file-size-baseline.json` | A production file over 500 lines never grows; a new one starts at 500 or under; only growth fails, so a file that shrinks passes with its entry unchanged, and `node scripts/file-size-baseline.mjs --write` tightens the baseline by hand; raising a number by hand is caught only by review (US-64 AC23) |
+ | Live-write gate | `tools/write-gate.mjs` | Live writes only from the main checkout or a session worktree, at exactly `origin/main` with no tracked change |
+-| Deploy | `deploy.yml` (CI, `ref: main`); `tools/release-checkout.sh` (manual, docs/deploy-runbook.md step 0) | Only merged code ships |
++| Deploy | `deploy.yml` (CI, the commit on `main` it was dispatched on); `tools/release-checkout.sh` (manual, docs/deploy-runbook.md step 0) | Only merged code ships |
+ 
+ Tests: `tests/worktree-guard.test.ts`, `tests/git-push-guard.test.ts` (runs `.claude/hooks/git-push-guard.test.sh`),
+ `tests/write-gate.test.ts`, `tests/release-checkout.test.ts` and `tests/stale-prs.test.ts`, all in `test:all`.
+diff --git a/docs/git-workflow.md b/docs/git-workflow.md
+index 9e8901aa8..5246c754e 100644
+--- a/docs/git-workflow.md
++++ b/docs/git-workflow.md
+@@ -81,7 +81,7 @@ Follow the linked procedures whenever they apply. [History and reasons](git-work
+    If you see [`fatal: stash failed`](gotchas/git-and-ci.md#fatal-stash-failed-in-new-worktree), follow the recovery there.
+    After merging main, re-review that part, push and let CI run again. Otherwise merge as is. What that skips (main changed a file the
+    PR reaches only further down its imports) is first tested by CI on main, and nothing ships before
+-   it passes: Pages waits for that run on the exact commit, and Deploy runs the full suite itself unless that run passed its exact commit (US-64 AC45). A red main
++   it passes: Pages waits for that run on the exact commit, and Deploy refuses a commit whose run is not green unless an override is stated (US-64 AC51). A red main
+    is then the next session's first fix. Once a re-run or a fix turns it green, a Pages run that already
+    refused it does not come back on its own: `gh workflow run pages.yml`, or the next Deploy's Pages smoke
+    fails on the refused run. Or let auto-ship merge it. Use merge commits, not squash: the cleanup
+@@ -90,7 +90,7 @@ Follow the linked procedures whenever they apply. [History and reasons](git-work
+    workflow-file PRs.
+ 5. **Deploy** only merged code (and, after a merge that touches `roadmap_text.html`, publish the changed section to
+    drstanfield.com/pages/roadmap through the Admin API, backup first, then run `node tools/roadmap-page-drift.mjs`
+-   until it prints IN SYNC; report it with the deploy): the CI Deploy always builds main's tip. Run it at the checkpoint (§ Checkpoints below), not
++   until it prints IN SYNC; report it with the deploy): the CI Deploy builds the commit it was dispatched on, main's tip at that moment, so a commit pushed later needs its own Deploy. Run it at the checkpoint (§ Checkpoints below), not
+    once per PR (auto-ship still deploys each merge it makes). Wait for main's push CI with `sh tools/wait-run.sh run <id>` (the only UTC run of a merged tree).
+    See [CLAUDE.md](../CLAUDE.md#deploy--environment-variables) for standing deploy permission.
+    Check that the head sha matches the merge and the outcome is `success`. Then start Deploy with `gh workflow run deploy.yml`, find
+diff --git a/docs/stories/US-46.md b/docs/stories/US-46.md
+index fa22fb5af..e425c55f3 100644
+--- a/docs/stories/US-46.md
++++ b/docs/stories/US-46.md
+@@ -14,9 +14,9 @@ As Brad, who took himself out of the merge loop (auto-ship, 2026-08-10), an agen
+ - AC12 (2026-10-30, from a code-standard audit): the workflow-integrity tripwire states the residual that holds today. It cancels a tampered run only after it starts, and its header used to say the deploy credentials were safe in those seconds behind the `production` environment wait timer. That timer was removed on 2026-09-02 (`deploy.yml`), so the header now says a run naming that environment can read the deploy secrets before it is cancelled, which is why the playbook revokes them. Comment only; no step changes. Tests: `tests/workflow-integrity-residual.test.ts`.
+ - AC13 (2026-11-02, security fix, GHSA-v69g-jc5m-3993 and GHSA-rmrp-qfvm-jf2p from Austin Bell's agent): the deploy secrets reach only a run on `main`, and every workflow-file change on `main` reaches Brad. (1) `deploy.yml` has no `pull_request` trigger: it runs only on a dispatch, and its gate refuses any ref but `refs/heads/main`. Auto-ship and people already deploy that way (`gh workflow run deploy.yml --ref main`); the labelled-merge path did nothing in its last 39 runs, and it is deleted with its approval check and its merge-commit assertion. That alone cannot keep the secrets on `main`, since a branch or PR runs its own copy of the workflow: the boundary is the `production` environment's deployment branches, set to `main` only by Brad. Until that setting is applied and confirmed through the API (`deployment_branch_policy` non-null, the branch-policy list holding only `main`), GHSA-v69g stays open (adversary R1). (2) Agent and loop sessions push as DrBradStanfield, so the tripwire can no longer trust that actor. A push to `main` that touches `.github/workflows/**` now opens or comments on the 🚨 issue whoever pushed it; a push by any other actor is still disabled and cancelled as well. The changed files come from the workflow folder's contents before and after the push, compared by blob sha, so a force-push rollback shows and no file cap applies; if the old side cannot be read, every file counts as changed (Codex R1, adversary N1). The daily audit reads `main`'s first-parent history (what was pushed or merged onto `main`, not a PR's own commits) and flags a commit there from the last 26 hours that changed workflow files with no SUCCESSFUL push-check run at that sha, by any author: a merge made with `GITHUB_TOKEN`, which starts no workflow, an intermediate commit of a multi-commit push, or a check that failed before alerting (Codex R2, adversary R2). Replayed over 20 days of real `main`, it flags 3 of 6 such commits, all direct pushes that no check ran on; the head-only version flagged 17 of 19, nearly every legitimate merge. (3) Every bot issue meant for Brad is assigned to him (the tripwire also @mentions him): a bot-created issue alone emails nobody, so the 🚨 issue, the stale-PR issue and the stranded-branch issue never reached him. An open stale-PR or stranded-branch issue opened before this gets him added when the watch next touches it; a closed stranded-branch issue stays silent, as before (Codex R4). The 🚨 issue has a new title, so the next alert opens a fresh, assigned one; the old unassigned #420 should be closed by hand. (4) Each watch only touches its own issue: author `github-actions[bot]` and the exact title, so a look-alike issue anyone can open cannot take an alert, have its body overwritten or silence a stranded branch. (5) The stale-PR issue escapes PR titles and branch names (table and markdown syntax; `@`, `://` and `www.` broken with a zero-width space, since GitHub autolinks bare URLs; Codex R3), so an outsider's title cannot ping or link from a bot post. Residual, stated: a push that edits or deletes `workflow-integrity.yml` itself silences both checks, since a push runs the pushed copy and the schedule runs `main`'s; nothing outside this repo's `main` watches for that, and the product-health loop's weekly git-log review runs with the same identity (adversary R3). A session holding Brad's token can still change a workflow; the change is reported, not prevented. Prevention needs an identity agents do not share (a separate bot account or GitHub App without `workflows: write`) or branch protection with a review agents cannot give; that is Brad's design call. Docs describing the deleted path are corrected (`docs/deploy-runbook.md`, `docs/loops/loop-master-architecture-explanation.md`, `docs/claude-codex.md`), and auto-ship's now-meaningless `ship` label step is deleted. Tests: `tests/deploy-main-only.test.ts` (no trigger but `workflow_dispatch`; the gate requires a dispatch on `refs/heads/main`; only the `deploy` job holds the environment, and it needs the gate; fails on the old file), `tests/stale-prs.test.ts` (the issue assigned to Brad; an `@`, a link, a `|` and a tag in a title and an `@` in a branch name inert; a look-alike issue never updated; its own issue refreshed and Brad added once; a bare URL broken). The tripwire's shell was checked with `bash -n`, its contents and run-list queries against the live repo (a real workflow commit and its rollback both detected), and its `jq` filters on sample data; it runs only on GitHub. The stranded-branch watch reports in one issue since AC24.
+ - AC14 (2026-11-04, Brad: "I agree with your recommendations. Proceed"): only Brad's commits auto-ship. After the verdict and `test` checks and before the veto issue opens, auto-ship pages `gh api --paginate repos/<repo>/pulls/<n>/commits?per_page=100` and refuses (no issue, exit 0, a log line naming the commit and its author) when any commit's `author.login` is not `DrBradStanfield`. One exception: auto-ship's own update-branch merge (AC5), authored by `github-actions[bot]`, which counts only when its committer is `web-flow`, GitHub verified its signature, it has exactly two parents, and its second parent is on main (the compare API answers `ahead` or `identical` from that parent to `main`); without it every later run would refuse that PR forever (#739 aabf6bd3, #734 19fca8df, #677 34995169). A commit with no linked login is unknown and refused; an API failure refuses (fail closed); so does a list whose length differs from the PR's commit count (the endpoint caps at 250) or that lacks the head sha (a head moved since the first read). Brad's local merge commits pass, since he authors them. Residual: `author.login` follows the commit's author email, so a commit with a spoofed author email maps to Brad; closing that needs verified (signed) commits, Brad's call. Tests: `tests/auto-ship-claim7.test.ts` "commit author gate" (all-Brad commits with a merge commit ship; an `austin` commit refuses without an issue; a null login refuses; an API error refuses; a list without the head, or shorter than the PR's count, refuses; auto-ship's own signed merge of main ships; a `github-actions[bot]` commit with one parent, unverified, another committer, or a second parent not on main refuses).
+-- AC15 (2026-11-03, from an Open Code Review scan; revised 2026-11-04 after Brad's review in group #830): an auto-shipped merge gets its own Pages run, and the deploy's Pages smoke waits for that run. Auto-ship merges with `GITHUB_TOKEN`, which starts no push workflow, so `pages.yml` never ran for an auto-shipped commit and `deploy.yml`'s pages-smoke found no run for it and smoked the previous Pages build (deploys of 9c0540aa and 05605759, 2026-11-02). After the merge, auto-ship dispatches `pages.yml` on `main`, then `deploy.yml` with `pages_sha` set to the merge commit (read from the PR once GitHub shows it merged). pages-smoke waits for the Pages run of `pages_sha`, not of `main`'s tip, so a later commit landing on `main` before pages-smoke starts no longer lets it skip the merged commit's Pages run (Codex, Brad's review). A dispatched run takes a few seconds to list, so pages-smoke looks for it up to 12 times, 10 seconds apart (about 2 minutes); if none appears it warns and goes on. The deploy job ships `main`'s tip, so when the `main` that pages-smoke checked out is a later commit than `pages_sha`, pages-smoke then looks once for that tip's own Pages run and, if one is listed, waits for it too; a tip with no listed run is taken as a server-only change (adversary, round 2). Only then does it smoke the live Pages site. A Deploy dispatched without `pages_sha` (by hand) looks up `main`'s tip once, as before. A `pages_sha` that is not a full 40-character lowercase sha fails pages-smoke before any lookup. If the Pages dispatch fails, the deploy still goes ahead and the veto issue's closing comment says the Pages smoke checked the previous Pages build; if the merge commit cannot be read, the deploy is dispatched with an empty `pages_sha` (main's tip, as before). What this costs, stated (adversary note in Brad's review): every auto-ship now dispatches Pages, server-only changes included (`workflow_dispatch` ignores pages.yml's `paths` filter), and a Pages run for the merged commit, or for a later tip found by that one look, that fails (its CI wait, the build or the fleet dashboard step), is cancelled (a newer queued Pages run replaces a pending one; since AC16 that run is followed instead, so only a cancelled run with no newer Pages run on `main` holds the deploy) or is still running when its 25-minute wait ends now stops the deploy through `needs: pages-smoke`, after the merge has happened; the two waits share pages-smoke's 35-minute job limit, and a job that runs past it also holds the deploy. Only a failed dispatch does not hold the deploy. Residuals, stated: `gh workflow run` cannot pin a sha, so if `main` moves in the seconds between the merge and the Pages dispatch, the Pages run belongs to the newer commit and pages-smoke, finding none for the merge commit, warns after about 2 minutes and is left with the one look at the tip; `pages.yml` builds `main`'s tip as it is when its run starts, which can be newer than the merge commit; a Deploy dispatched by hand right after a push, and the look at a later tip, look only once, so a run that lists late is not waited on; the deploy job checks `main` out again after pages-smoke, so a commit landing while pages-smoke runs is deployed without its own Pages run being waited on, as before this change; only `pages_sha` and the checked-out tip are looked up, never the commits between them, so a widget or health-core commit that lands after the merge and is followed by a server-only commit (which gets no Pages run) before pages-smoke checks out `main` is deployed without its own Pages run being waited on, as before this change (the tip check closes that case only when that commit is the tip). Tests: `tests/auto-ship-claim7.test.ts` ("Pages run for the merged commit"), `tests/deploy-pages-smoke-wait.test.ts` (runs the real pages-smoke wait step under a fake `gh` and `git`).
+-- AC16 (2026-11-04, Brad's answers on #804: 2 minutes is enough, and a missing Pages run should warn, not fail, but the warning must reach him): three follow-ups to AC15. (1) A replaced Pages run is followed. `pages.yml` runs in one `concurrency: pages` group with `cancel-in-progress: false`, so a newer queued Pages run cancels a pending one, and every Pages run builds `main`'s tip as it is when the run starts. When a Pages run that pages-smoke waits for (the merged commit's, the later tip's, or a hand deploy's) ends `cancelled`, pages-smoke looks for the newest `pages.yml` run on `main` up to 12 times, 10 seconds apart, and if its id is higher than the cancelled run's, waits for that run instead under the same rules: success goes on, and a failure, a timeout, or a cancellation with nothing newer fails the step; a run that is itself replaced is followed again. GitHub gives no reason for a cancellation, so "replaced" means a newer run on `main` exists: a run cancelled by hand while a later Pages run on `main` exists is followed too. A cancelled run with no newer run on `main` still fails pages-smoke, now after those 12 looks (about 2 minutes). Only a cancelled run is followed; a failed one fails as before. (2) A missing run reaches Brad. When pages-smoke finds no run for `pages_sha` after its 12 looks, it keeps the `::warning::` and also comments on the gate's notification issue (`needs.gate.outputs.notify_issue`, the 🚀 deploy issue assigned to Brad), mentioning `@DrBradStanfield`, with the commit, the run link, that the missing run alone does not stop the deploy, and what the same step does next: if `main` has moved on and its tip has a Pages run (one look, as in AC15), pages-smoke waits for that run and stops the deploy unless it, or a newer run that replaces it, succeeds; otherwise it smokes the Pages site as it stands, which may not hold this commit yet. The comment is posted as soon as the run is found missing, so Brad hears early. That is before the tip wait, `npm ci`, the Playwright install and the smoke, so the comment says what can still happen, not what did; a later step can still stop the deploy. A failed comment adds a second `::warning::` and nothing else; an empty issue number skips the comment (the gate sets it whenever it succeeds, and pages-smoke runs only after the gate). A hand deploy with no run for `main`'s tip, and a later tip with no run, are taken as server-only changes and get no comment, as before. pages-smoke's token, which had the repository default, is now `contents: read`, `actions: read` and `issues: write` (plus `metadata: read`, which GitHub gives every job token), and its checkout no longer stores the token in `.git/config` (`persist-credentials: false`). The `permissions:` block does the narrowing; `persist-credentials: false` only keeps the token out of `.git/config`. Neither hides it from the job's `npm ci` install scripts, which on a GitHub-hosted runner can still read it from the runner's memory (passwordless sudo, as in the tj-actions/changed-files compromise, CVE-2025-30066). (3) The merged state is read up to 3 times. Auto-ship takes `merge_commit_sha` only once the PR reads as merged; when a read fails, shows the PR not yet merged, or has no merge commit, it reads again 2 seconds later, up to 3 reads, and only then dispatches the deploy with an empty `pages_sha` (main's tip, as before). Costs and residuals, stated: each followed run gets its own 25-minute wait, all inside pages-smoke's 35-minute job limit, so a chain of replacements that runs past it holds the deploy; only runs on `main` are followed, so a merged commit's run replaced by a run for a push to `dev` (same group, and it also rebuilds `main`) still fails pages-smoke (there is no `dev` branch today); only the newest run on `main` is read, so a replaced run is followed to the newest one even when an earlier newer run would finish first; the missing-run comment is not sent for the later tip's one look or a hand deploy; a merged state still not shown after 3 reads (about 4 seconds) gives an empty `pages_sha`, as before; one HTTP error (a 502 or a rate limit) on any newer-run lookup ends pages-smoke at once under `set -e`, with no retry and no `::error::` line, so the deploy is held, as AC15's lookups already do ("up to 12 times" counts looks for a newer run that has not listed yet, not retries of a failed call). Tests: `tests/deploy-pages-smoke-wait.test.ts` ("a replaced Pages run, a missing run (US-46 AC16)", including a failed newer-run lookup ending the step after one call, and a missing run followed by the tip's run: one comment, then exit 1 when that run fails or is cancelled, 0 when it succeeds), `tests/auto-ship-claim7.test.ts` ("Pages run for the merged commit", the merged-state reads); both run the real steps under a fake `gh`.
+-- AC17 (2026-11-11, Brad: "open the PR and merge it. you have permission"): a slow package mirror does not leave a live deploy unverified. On 2026-11-10 two Deploy runs (42762608146, 42792097769) finished the deploy, then spent verify-live's whole 15 minutes in `npx playwright install --with-deps webkit`, downloading system packages from Ubuntu's apt mirror; GitHub ended the job as cancelled, the live check never ran and the deploy issue stayed open. apt never failed; it crawled. The fix for a crawl is the limit: verify-live's is 40 minutes, not 15; a healthy run takes about a minute. At the rates seen, one run needed about 16 minutes of downloads and the slower about 24 to 30, with unpacking, the browser download and the smoke still to come; 40 gives the slower run some room, and a worse crawl still fails. The install step, in pages-smoke and verify-live alike, also runs the install up to 3 times; that covers only an install that fails outright. No apt setting is added: the runner image already sets apt's retry and timeout in `/etc/apt/apt.conf.d/zz-retries`, which sorts after the file the first draft wrote and overrides it. Costs, stated: a verify-live that is truly stuck holds the deploy queue for 40 minutes; pages-smoke keeps its 35-minute limit, so a long Pages wait plus a slow install can still stop a deploy before it starts; a crawl longer than 40 minutes still fails. The concurrency group is unchanged: a queued deploy replaced by a newer one ends cancelled with no jobs, which is harmless because every run deploys main's tip. Test: `tests/deploy-install-retry.test.ts` runs the real install step under a fake `npx` (one try, a retry, three failures), checks the two steps match, that the step uses no `sudo` and writes no apt config, and that verify-live's limit is 30 to 45 minutes.
++- AC15 (2026-11-03, from an Open Code Review scan; revised 2026-11-04 after Brad's review in group #830; amended 2026-12-24 with US-64 AC51: the deploy job ships the commit Deploy was dispatched on, and pages-smoke checks that commit out): an auto-shipped merge gets its own Pages run, and the deploy's Pages smoke waits for that run. Auto-ship merges with `GITHUB_TOKEN`, which starts no push workflow, so `pages.yml` never ran for an auto-shipped commit and `deploy.yml`'s pages-smoke found no run for it and smoked the previous Pages build (deploys of 9c0540aa and 05605759, 2026-11-02). After the merge, auto-ship dispatches `pages.yml` on `main`, then `deploy.yml` with `pages_sha` set to the merge commit (read from the PR once GitHub shows it merged). pages-smoke waits for the Pages run of `pages_sha`, not of `main`'s tip, so a later commit landing on `main` before pages-smoke starts no longer lets it skip the merged commit's Pages run (Codex, Brad's review). A dispatched run takes a few seconds to list, so pages-smoke looks for it up to 12 times, 10 seconds apart (about 2 minutes); if none appears it warns and goes on. pages-smoke checks out the dispatched commit, not `main`'s tip, so when that is a later commit than `pages_sha`, pages-smoke then looks once for its own Pages run and, if one is listed, waits for it too; a commit with no listed run is taken as a server-only change (adversary, round 2). Only then does it smoke the live Pages site. A Deploy dispatched without `pages_sha` (by hand) looks up the dispatched commit once. A run started for a commit after the dispatched one is read only when the run waited for was cancelled (AC16). A `pages_sha` that is not a full 40-character lowercase sha fails pages-smoke before any lookup. If the Pages dispatch fails, the deploy still goes ahead and the veto issue's closing comment says the Pages smoke checked the previous Pages build; if the merge commit cannot be read, the deploy is dispatched with an empty `pages_sha` (the dispatched commit's run only). What this costs, stated (adversary note in Brad's review): every auto-ship now dispatches Pages, server-only changes included (`workflow_dispatch` ignores pages.yml's `paths` filter), and a Pages run for the merged commit, or for the dispatched commit found by that one look, that fails (its CI wait, the build or the fleet dashboard step), is cancelled (a newer queued Pages run replaces a pending one; since AC16 that run is followed instead, so only a cancelled run with no newer Pages run on `main` holds the deploy) or is still running when its 25-minute wait ends now stops the deploy through `needs: pages-smoke`, after the merge has happened; the two waits share pages-smoke's 35-minute job limit, and a job that runs past it also holds the deploy. Only a failed dispatch does not hold the deploy. Residuals, stated: `gh workflow run` cannot pin a sha, so if `main` moves in the seconds between the merge and the Pages dispatch, the Pages run belongs to the newer commit and pages-smoke, finding none for the merge commit, warns after about 2 minutes and is left with the one look at the dispatched commit; `pages.yml` builds `main`'s tip as it is when its run starts, and the smoke opens the live Pages site, so a commit that lands after the dispatch can be what that run built or what is smoked, though this Deploy does not ship it, and so it can stop a green deploy or hide a failed Pages build of the dispatched commit; a dispatched commit with no Pages run of its own goes on even when the last Pages run before it failed, as before; a Deploy dispatched by hand right after a push, and the look at a dispatched commit later than `pages_sha`, look only once, so a run that lists late is not waited on; a commit landing after the dispatch is not deployed by that run (US-64 AC51); only `pages_sha` and the dispatched commit are looked up, never the commits between them, so a widget or health-core commit that lands between the merge and the Deploy dispatch and is followed by a server-only commit (which gets no Pages run) that Deploy is dispatched on is deployed without its own Pages run being waited on, as before this change (the second look closes that case only when that commit is the dispatched one). Tests: `tests/auto-ship-claim7.test.ts` ("Pages run for the merged commit"), `tests/deploy-pages-smoke-wait.test.ts` (runs the real pages-smoke wait step under a fake `gh` and `git`).
++- AC16 (2026-11-04, Brad's answers on #804: 2 minutes is enough, and a missing Pages run should warn, not fail, but the warning must reach him; amended 2026-12-24 with US-64 AC51: the dispatched commit takes the place of `main`'s tip): three follow-ups to AC15. (1) A replaced Pages run is followed. `pages.yml` runs in one `concurrency: pages` group with `cancel-in-progress: false`, so a newer queued Pages run cancels a pending one, and every Pages run builds `main`'s tip as it is when the run starts. When a Pages run that pages-smoke waits for (the merged commit's or the dispatched commit's) ends `cancelled`, pages-smoke looks for the newest `pages.yml` run on `main` up to 12 times, 10 seconds apart, and if its id is higher than the cancelled run's, waits for that run instead under the same rules: success goes on, and a failure, a timeout, or a cancellation with nothing newer fails the step; a run that is itself replaced is followed again. GitHub gives no reason for a cancellation, so "replaced" means a newer run on `main` exists: a run cancelled by hand while a later Pages run on `main` exists is followed too. A cancelled run with no newer run on `main` still fails pages-smoke, now after those 12 looks (about 2 minutes). Only a cancelled run is followed; a failed one fails as before. (2) A missing run reaches Brad. When pages-smoke finds no run for `pages_sha` after its 12 looks, it keeps the `::warning::` and also comments on the gate's notification issue (`needs.gate.outputs.notify_issue`, the 🚀 deploy issue assigned to Brad), mentioning `@DrBradStanfield`, with the commit, the run link, that the missing run alone does not stop the deploy, and what the same step does next: if the dispatched commit is later than `pages_sha` and has a Pages run (one look, as in AC15), pages-smoke waits for that run and stops the deploy unless it, or a newer run that replaces it, succeeds; otherwise it smokes the Pages site as it stands, which may not hold this commit yet. The comment is posted as soon as the run is found missing, so Brad hears early. That is before the wait for the dispatched commit's run, `npm ci`, the Playwright install and the smoke, so the comment says what can still happen, not what did; a later step can still stop the deploy. A failed comment adds a second `::warning::` and nothing else; an empty issue number skips the comment (the gate sets it whenever it succeeds, and pages-smoke runs only after the gate). A hand deploy with no run for the dispatched commit, and a dispatched commit later than `pages_sha` with no run, are taken as server-only changes and get no comment, as before. pages-smoke's token, which had the repository default, is now `contents: read`, `actions: read` and `issues: write` (plus `metadata: read`, which GitHub gives every job token), and its checkout no longer stores the token in `.git/config` (`persist-credentials: false`). The `permissions:` block does the narrowing; `persist-credentials: false` only keeps the token out of `.git/config`. Neither hides it from the job's `npm ci` install scripts, which on a GitHub-hosted runner can still read it from the runner's memory (passwordless sudo, as in the tj-actions/changed-files compromise, CVE-2025-30066). (3) The merged state is read up to 3 times. Auto-ship takes `merge_commit_sha` only once the PR reads as merged; when a read fails, shows the PR not yet merged, or has no merge commit, it reads again 2 seconds later, up to 3 reads, and only then dispatches the deploy with an empty `pages_sha` (the dispatched commit's run only). Costs and residuals, stated: a newer run may build a later commit that this Deploy does not ship, so a Pages failure of the dispatched commit that the later one fixes is not seen, and a failure the later one adds holds the deploy; each followed run gets its own 25-minute wait, all inside pages-smoke's 35-minute job limit, so a chain of replacements that runs past it holds the deploy; only runs on `main` are followed, so a merged commit's run replaced by a run for a push to `dev` (same group, and it also rebuilds `main`) still fails pages-smoke (there is no `dev` branch today); only the newest run on `main` is read, so a replaced run is followed to the newest one even when an earlier newer run would finish first; the missing-run comment is not sent for the dispatched commit's one look or a hand deploy; a merged state still not shown after 3 reads (about 4 seconds) gives an empty `pages_sha`, as before; one HTTP error (a 502 or a rate limit) on any newer-run lookup ends pages-smoke at once under `set -e`, with no retry and no `::error::` line, so the deploy is held, as AC15's lookups already do ("up to 12 times" counts looks for a newer run that has not listed yet, not retries of a failed call). Tests: `tests/deploy-pages-smoke-wait.test.ts` ("a replaced Pages run, a missing run (US-46 AC16)", including a failed newer-run lookup ending the step after one call, and a missing run followed by the dispatched commit's run: one comment, then exit 1 when that run fails or is cancelled, 0 when it succeeds), `tests/auto-ship-claim7.test.ts` ("Pages run for the merged commit", the merged-state reads); both run the real steps under a fake `gh`.
++- AC17 (2026-11-11, Brad: "open the PR and merge it. you have permission"): a slow package mirror does not leave a live deploy unverified. On 2026-11-10 two Deploy runs (42762608146, 42792097769) finished the deploy, then spent verify-live's whole 15 minutes in `npx playwright install --with-deps webkit`, downloading system packages from Ubuntu's apt mirror; GitHub ended the job as cancelled, the live check never ran and the deploy issue stayed open. apt never failed; it crawled. The fix for a crawl is the limit: verify-live's is 40 minutes, not 15; a healthy run takes about a minute. At the rates seen, one run needed about 16 minutes of downloads and the slower about 24 to 30, with unpacking, the browser download and the smoke still to come; 40 gives the slower run some room, and a worse crawl still fails. The install step, in pages-smoke and verify-live alike, also runs the install up to 3 times; that covers only an install that fails outright. No apt setting is added: the runner image already sets apt's retry and timeout in `/etc/apt/apt.conf.d/zz-retries`, which sorts after the file the first draft wrote and overrides it. Costs, stated: a verify-live that is truly stuck holds the deploy queue for 40 minutes; pages-smoke keeps its 35-minute limit, so a long Pages wait plus a slow install can still stop a deploy before it starts; a crawl longer than 40 minutes still fails. The concurrency group is unchanged: a queued deploy replaced by a newer one ends cancelled with no jobs, which is harmless when the newer run ships, since its commit was dispatched later and contains the older one's; if the newer run is refused (US-64 AC51), neither commit ships until Deploy is dispatched again. Test: `tests/deploy-install-retry.test.ts` runs the real install step under a fake `npx` (one try, a retry, three failures), checks the two steps match, that the step uses no `sudo` and writes no apt config, and that verify-live's limit is 30 to 45 minutes.
+ - AC18 (2026-11-12, Brad: cut CI and review volume): no Claude Review runs on a PR that carries `hold`; its owner merges it by hand. A label event starts and cancels nothing. A review that starts on a PR already labelled `hold` (its first step re-reads the live labels after 5 s) ends green at once without reviewing. It fails open: a `hold` that lands more than 5 s after the PR opens is missed, and a failed labels read counts as not held; either way that review runs (the costly but safe default). Adding `hold` to a PR whose review is already past that first step lets that one review finish: the one change from 2026-11-12, when adding `hold` cancelled it, because the CANCELLED `review` entry it left made merge-gated refuse the PR (exit 9) until someone re-ran the job (2026-11-13). A newer push to a PR cancels its older review and its older CI run. Pushes to main, manual runs and the two nightly CI runs are never cancelled. Every CI job has a time limit. Known limit: closing and reopening a PR while CI runs cancels the first run on the same commit; auto-ship may then refuse that PR (it fails closed); push again or re-run CI. Test: `tests/ci-jobs.test.ts` (US-46 AC18).
+ - AC19 (2026-11-23, Brad: "do all of these", item 5): a dropped connection to Fly's remote builder does not fail the Deploy. On 2026-11-21 (UTC) run 44937567239's first Fly step failed about 28 s in with "failed to fetch an image or build from source ... rpc error: code = Unavailable desc = error reading from server: EOF", after the Shopify extensions were published, so the widget was new and the servers old. Each of the two Fly deploy steps now retries the same command once, with one `::warning::`, and only when one output line holds "failed to fetch an image or build from source" followed by "rpc error: code = Unavailable". Any other failure, and a second drop, fails the step at once, as before. Plain bash in the step, no new action; command, flags, `--build-secret` and env unchanged. Cost, stated: the step's output goes through `tee` with stderr merged into stdout. Test: `tests/deploy-fly-retry.test.ts` runs both real steps under a fake `flyctl` (first-time success, one drop then success, the real line among others, two drops, other failures with no retry, another rpc code beside an unrelated EOF line not retried, flyctl's own exit code kept, the secret never printed).
+ - AC20 (2026-11-27, Brad: "make auto-ship refuse any PR that touches ios/"): auto-ship never merges a PR that changes, adds, deletes or renames any path under `ios/`. Right after the `hold` check, before the verdict, `test` and author checks and before any veto issue, it reads `gh api --paginate repos/<repo>/pulls/<n>/files?per_page=100` and ends with exit 0, no issue and no merge, logging "touches ios/: merged by hand through the session merge gate; the simulator run comes at the checkpoint — not shipping." when any file's `filename` or `previous_filename` (a rename out of `ios/`) starts with `ios/`, in any case (`IOS/` counts). It fails closed: a list that cannot be read refuses, and so does one whose length differs from the PR's `changed_files` (the files endpoint stops at 3,000 files, so a longer diff always refuses). The check runs once, on the head read at the start; a new commit later in the run already stops the merge (sha re-check after the window). Why: an iPhone change is merged by hand through the session merge gate, and its simulator run comes at the checkpoint (there is no per-PR simulator run). Limits, stated: only paths under `ios/` count, so a change elsewhere that the iPhone engine bundle reads (for example `packages/health-core/`) still auto-ships; the log line is in the run's log, not a PR comment. Test: `tests/auto-ship-claim7.test.ts` "PRs that touch ios/ (US-46 AC20)" runs the real step under a fake `gh` (the list is asked for with `--paginate`, and a list shorter than `changed_files` refuses; an `ios/` file first or after 400 others refuses; a rename out of `ios/` refuses; `IOS/HealthRoadmap/X.swift` refuses; `docs/ios/`, `iosx/` and `tools/ios-compile-paths.sh` still ship; an unreadable list refuses; none of the refusals opens an issue or dispatches a workflow); with the condition removed the three `ios/` cases fail, and without `tolower` the case test fails.
+diff --git a/docs/stories/US-64.md b/docs/stories/US-64.md
+index 85d53ed3a..974de7b0d 100644
+--- a/docs/stories/US-64.md
++++ b/docs/stories/US-64.md
+@@ -46,12 +46,13 @@ As Brad, I run many Claude sessions at once. Each works in its own worktree on a
+ - AC42 (no new explicit `any`, 2026-11-22, from Austin Bell's agent at Austin's request): app and test TypeScript add no explicit `any`. `scripts/explicit-any-ratchet.test.ts` parses every tracked `.ts`, `.tsx`, `.mts` and `.cts` file (hand-written `.d.ts` and `.d.mts` included, files the file-size tool marks GENERATED skipped) with the repo's own `typescript` parser and counts each `any` keyword used as a type: `: any`, `as any`, `any[]`, `Array<any>`, `Record<string, any>`, `Promise<any>`, `<any>value`, and a `type X = any` alias once, where it is declared. Comments, strings and a name spelled `any` do not count. The test fails when a file listed in `scripts/explicit-any-baseline.json` has more than its recorded count, or when any other file has one, so a new file starts with none and a file's count never rises. Only a rise fails (Brad 2026-11-28; before, an entry above its file's count, or for a file with none or gone, failed until rewritten): a fall passes with its entry unchanged. The limit: until someone tightens that entry, `any` can come back up to the recorded count unflagged, in a file that went to 0 too. `node scripts/explicit-any-baseline.mjs --write` tightens the baseline by hand. The one named exception is `type Loose = any` in `packages/health-core/src/sentry-scrub-server.ts`: Sentry hands the scrubber SDK data of any shape, read as the `.mjs` reads it, and a change there is a change to the privacy scrubber, Brad's call. It stays in the baseline at 1, and the test holds the exception list fixed. After removing one, `node scripts/explicit-any-baseline.mjs --write` lowers or drops the entry. Not checked: implicit `any` is left to `strict`, which every tsconfig in the repo sets, wherever a type check covers the file; `any` that arrives through a library's own types is not counted; `.mjs` and `.js` files are not TypeScript and are not scanned (`.mts` and `.cts` are).
+ - AC43 (iOS compile required where it builds, 2026-11-27, amends AC32's advisory exception: a PR that changed a Swift test file merged while `ios-compile` was still running; it passed later): `ios-compile` stays advisory, except on a PR that changes what that job builds. The one rule is `tools/ios-compile-paths.sh`, sourced by both tools: a path, case ignored, that is a Swift file under `ios/`, or is under `ios/HealthRoadmap/`, `ios/HealthRoadmapTests/`, `ios/HealthRoadmapUITests/` or `ios/HealthRoadmap.xcodeproj/`, or is `ios/HealthRoadmap-Info.plist` or `ios/HealthRoadmap.entitlements` (what `xcodebuild build-for-testing` reads; the job builds no engine bundle). On such a PR, `tools/merge-gated.sh` (default mode) prints one note that the check is required, then refuses while it is unfinished or has not reported (8) and when it is not SUCCESS or SKIPPED (9); and `tools/wait-run.sh pr` waits for it, even before it appears, and counts it like any check, so a red one is `checks_failed`. When it has not reported, the refusal says its workflow may not have started (GitHub's path filter is case-sensitive and reads only a diff's first 300 files) and names the remedy: re-run it, or dispatch it and merge with `--commit-checks`. With `--commit-checks`, which skips the rollup, the newest `ios-compile.yml` run on the sha stands in: none or unfinished refuses 8, any conclusion but success 9. merge-gated reads the PR's paths from git, NUL-delimited and renames split (review of PR 2214: git quotes a path holding `"`, `\` or a control character even with `core.quotepath=false`, and a quoted path matched no rule); wait-run reads them once from the REST files endpoint before it polls (a failed read is a gh error, retried). Both fail closed the same way: a control character in a path (a newline included) becomes `\001`, which the rule counts as required, and merge-gated then lets main's copy judge the PR; a missing or failing rule refuses (4) in merge-gated and counts as required in wait-run. Every other PR, iOS docs, engine code and scripts included, keeps the check advisory with its note. The rule file is a gate file: a PR that changes it is judged by main's copy. A PR that changes `.github/workflows/ios-compile.yml` refuses (19) in both modes with a note: its `ios-compile` result came from its own workflow, so the owner reviews that diff and merges by hand. Limits: auto-ship (`.github/workflows/auto-ship.yml`) merges a `claude/*` PR on `test` alone and never reads `ios-compile`; it is an owner-only file, so that change waits on the owner. The workflow's path filter is case-sensitive while the rule ignores case, so `IOS/x.swift` makes the check required though the job never starts; and on a diff over 300 files the job may not start either: both refuse 8 until the owner re-runs or dispatches it. wait-run reads the paths once, so a later push that adds the first Swift file is not seen in that wait (merge-gated still judges it). Tests: `tools/merge-gated.test.ts` (a Swift PR with the check in progress or queued refuses 8, failed refuses 9, absent refuses 8 naming the cause and remedy, green merges; a Swift file renamed away counts; non-build iOS files keep it advisory; `--commit-checks` with no run or an unfinished newest run refuses 8, a failed newest run 9 even over an older green one, a green newest run merges, and a PR outside the rule reads no `ios-compile.yml` runs; a PR changing the workflow refuses 19 in both modes; the rule file sends a PR to main's copy; the rule on each build input, a case variant, iOS docs, engine, scripts, near names and a `\001` line), `tools/merge-gated-generated.test.ts` (real git: a PR adding `ios/HealthRoadmap/a"b.swift`, `ios/HealthRoadmap/a\b.swift` or a tab-holding docs path refuses 8; a plain docs PR merges), `tools/wait-run.test.ts` (a Swift PR waits while the check runs or is absent, a red one is `checks_failed`, a green one counts; the same quote, backslash and tab names wait, a plain name does not; non-build iOS files keep it advisory; a failing files read gives up after 10 gh errors).
+ - AC44 (retired glossary words stay retired, 2026-11-27, Brad's lead T42 in `docs/untangle/state-leads/T42.csv`, from Austin Bell's agent at Austin's request): CI's test run makes the check `node scripts/glossary-words.mjs` makes. Before this, nothing ran that script on a push. `scripts/glossary-words-ratchet.test.ts` counts each rule's retired word in the files git tracks, with the script's own `countAll`, and compares the counts with `scripts/glossary-words-baseline.json` through the script's own `compare`. So it fails when a file uses a retired word more often than recorded (a file the baseline does not list counts as recorded 0), naming the file, the word, both counts and the rule. Only a rise fails (Brad 2026-11-28; before, a count that fell below its record failed until the record was lowered): a fix passes with the record unchanged, and until someone tightens it the word can come back up to the recorded count unflagged. `node scripts/glossary-words.mjs --write` tightens the records by hand: it lowers a record, refuses to raise a rule the JSON has, and seeds one it has not. What counts as a use, and where, is the script's rule, tested in `scripts/glossary-words.test.ts`: comments, tests and dated docs are not read. Limits: raising a number in the JSON by hand, deleting a rule's entry so that `--write` seeds it again at today's count, or adding a `keep` pattern to a rule is caught only by review; a file git does not track is not read until it is added. Tests: `scripts/glossary-words-ratchet.test.ts` (the tracked tree matches the baseline), `scripts/glossary-words.test.ts` (`compare` fails a grown count and a new file, and passes a fallen count). Probed, not in the tests: on a copy of the tree, a retired word added to a guide, to a web string and to a file the baseline lists each fails the ratchet test naming the file and word; the same word in a comment passes.
+-- AC45 (Deploy trusts main's push CI on the same commit, Brad 2026-12-04: "Each Deploy re-runs the whole test suite that CI already ran"; run 47284227691 spent 920 of the deploy job's 1,221 s on it, unsharded, after CI's push run 47283646503 had passed the same commit): `deploy.yml`'s `ci-proof` job, holding only `actions: read`, looks for ci.yml's newest run with event push, branch main, this repository and `head_sha` exactly the dispatched commit (`github.sha`). It waits up to 20 minutes for that run (or a re-run of it) to finish, then requires conclusion success and, in the latest attempt, `checks`, `test` and all 12 unit shards (6 in UTC, 6 in America/Los_Angeles) completed with success; only then does it output the commit as `proven_sha`. The `deploy` job skips its full suite only when the commit it checked out (main's tip) equals `proven_sha`. Every other case runs the suite as before, rather than failing the deploy: no push run (auto-ship merges with GITHUB_TOKEN, which starts none, so auto-shipped deploys still run the suite), only a pull-request or forked run on that sha, a run not finished in 20 minutes, a red, cancelled or timed-out run, a newer red push run beside an older green one, a skipped or missing suite job (a future path filter or matrix change), an API error, main moved on after the dispatch or an old Deploy re-run, or the `run_tests` input set (a boolean, default false, that forces the suite). Running the suite is the fallback, not a refusal, because it is exactly the old behaviour: no case ships a commit no suite passed, and none blocks a deploy that would have shipped before. Builds still run in the deploy; its typecheck follows the suite (AC49). `ios-compile` is not required: it runs on pull requests only and was never part of the deploy's suite. Limits: the proof trusts ci.yml as it stood at that commit, as the deploy's own suite trusted that commit's test scripts; a crash of the `ci-proof` job itself (not a "not proven") skips the deploy, which fails closed; each API call gets 30 s and the job 30 minutes, so a call that hangs proves nothing rather than holding the deploy; a CI run still queued or running past the 20-minute wait makes that deploy slower than before (the wait plus the suite); a CI run that went green only on a re-run of its failed jobs may not count as proof (the jobs list for the latest attempt may not show every job green), and then the suite runs; nothing here was dry-run against production (a dispatch from a branch cannot reach it). Tests: `tests/deploy-ci-proof.test.ts` (the real step under a fake `gh` and real jq for each case above; the deploy job's decision step; the job's permissions, needs and the input).
++- AC45 (Deploy trusts main's push CI on the same commit, Brad 2026-12-04: "Each Deploy re-runs the whole test suite that CI already ran"; run 47284227691 spent 920 of the deploy job's 1,221 s on it, unsharded, after CI's push run 47283646503 had passed the same commit): `deploy.yml`'s `ci-proof` job, holding only `actions: read`, runs once `ci-green` allows the deploy (AC51) and looks for ci.yml's newest run with event push, branch main, this repository and `head_sha` exactly the dispatched commit (`github.sha`). It waits up to 20 minutes for that run (or a re-run of it) to finish, then requires conclusion success and, in the latest attempt, `checks`, `test` and all 12 unit shards (6 in UTC, 6 in America/Los_Angeles) completed with success; only then does it output the commit as `proven_sha`. The `deploy` job skips its full suite only when the commit it checked out (the dispatched one, AC51) equals `proven_sha`. Every other case runs the suite as before, rather than failing the deploy: no push run (auto-ship merges with GITHUB_TOKEN, which starts none, so auto-shipped deploys still run the suite), only a pull-request or forked run on that sha, a run not finished in 20 minutes, a red, cancelled or timed-out run, a newer red push run beside an older green one, a skipped or missing suite job (a future path filter or matrix change), an API error, or the `run_tests` input set (a boolean, default false, that forces the suite). Running the suite is the fallback, not a refusal, because it is exactly the old behaviour: no case ships a commit no suite passed, and none blocks a deploy that would have shipped before. Builds still run in the deploy; its typecheck follows the suite (AC49). `ios-compile` is not required: it runs on pull requests only and was never part of the deploy's suite. Limits: the proof trusts ci.yml as it stood at that commit, as the deploy's own suite trusted that commit's test scripts; a crash of the `ci-proof` job itself (not a "not proven") skips the deploy, which fails closed; each API call gets 30 s and the job 30 minutes, so a call that hangs proves nothing rather than holding the deploy; under an override (AC51), a CI run still queued or running past the 20-minute wait makes that deploy slower (the wait plus the suite); a CI run that went green only on a re-run of its failed jobs may not count as proof (the jobs list for the latest attempt may not show every job green), and then the suite runs; nothing here was dry-run against production (a dispatch from a branch cannot reach it). Tests: `tests/deploy-ci-proof.test.ts` (the real step under a fake `gh` and real jq for each case above; the deploy job's decision step; the job's permissions, needs and the input).
+ - AC46 (three CLAUDE.md rules held by tests, 2026-12-04): tests now catch the common accidental breaks of three security and build rules that lived only as prose; the limits below say what they miss. (a) CORS: `ALLOWED_ORIGINS` (`app/lib/local-first-route.server.ts`) is exactly `https://drbradstanfield.github.io` and `https://drstanfield.com`, so adding or removing an origin fails. `corsHeaders` returns the header with exactly the allowed origin, and none for another origin, a missing Origin, `null`, a localhost, 127.0.0.1 or [::1] origin, plain http, a subdomain or a look-alike that starts or ends with an allowed host. Only `local-first-route.server.ts` sets `Access-Control-Allow-Origin` (as a quoted key or a `.set(` argument, any case), so a second module, an echoed Origin or a constant fails, and no app file sets it to a literal `*`. (b) No production file under `app/`, and no repo-root `.mjs` the server image runs with no build step (`instrument.server.mjs`, `instrument-scrub.mjs`, `instrument-self-report.mjs`), imports `@roadmap/health-core`; server code deep-imports health-core, because the Fly Docker build has no workspace symlink. (c) `dangerouslySetInnerHTML` appears only in `ChatMessageBubble.tsx` and `DocumentLightbox.tsx`, whose escaping `widget-src/src/lib/markdown.test.ts` pins; `createElement('script')` only in `widget-src/src/storage/drive-gis.ts`; `document.write` only in `widget-src/src/components/PlanPdf.tsx`; and nothing under `app/`, `widget-src/src`, `widget-src/standalone` or `packages/health-core/src` assigns `.innerHTML` or `.outerHTML`, calls `insertAdjacentHTML`, `eval(` or `new Function(`. A comment or string naming a banned item counts, so such comments are reworded. Test files are exempt from every scan, and `.test-helpers.` files from the (a) and (b) scans: they load only under vitest and never ship (one test file imports the package name today, type-only). The (a) and (b) scans walk the tracked production files the file-size ratchet walks (`productionFiles` in `scripts/file-size-baseline.mjs`, plus its generated files for the root `.mjs`); the (c) scan builds its own list (AC46a). Tests: `app/lib/local-first-route.server.cors.test.ts`, `app/lib/health-core-imports.guard.test.ts`, `scripts/raw-html-guard.test.ts`; each check failed on a temporary mutation. Limits: a source scan guards against accident, not intent. It misses a header, import or call built from strings, indirect eval, a bare `Function(` and string timers. The (a) and (b) scans read only the files the file-size ratchet counts, and (c) only the files AC46a lists; none reads a file git does not track until it is added.
+ - AC46a (2026-12-10, amends AC46 (c), from Austin Bell's agent at Austin's request): the raw HTML scan builds its own file list instead of the file-size ratchet's: every tracked `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.mts`, `.cjs`, `.cts`, `.html` and `.liquid` file under `app/`, `widget-src/src`, `widget-src/standalone`, `packages/health-core/src` and `extensions/health-tool-widget/blocks` (the Shopify theme blocks), in any folder, `.test-helpers.` files included; only `.test.` and `.spec.` files and `__snapshots__/` are left out. It reads every file the ratchet counts under the first four roots, and every theme block. Four more items appear in no file: `srcdoc`, `createContextualFragment`, `setHTMLUnsafe` and `parseFromString(`; the `.innerHTML` / `.outerHTML` item also counts `||=`, `??=` and `&&=`. The standalone page's load-failure notice (US-65 AC8), an inline script in `widget-src/standalone/index.html` that the scan now reads, builds its markup with DOM calls, so every list stays as AC46 states it. Tests: `scripts/raw-html-guard.test.ts` (a plant of each item in each newly covered file type and folder failed its own row; dropping a root or the theme blocks from the list fails a coverage case). Limits: a source scan guards against accident, not intent; it reads tracked source under the listed roots.
+ - AC46b (2026-12-12, amends AC46a, from Brad's agent's review of it): the raw HTML scan counts `srcdoc` in any letter case, wherever it stands as a word (an attribute, a property, a quoted name), apart from the `about:srcdoc` URL, which names a document and sets no markup. Two more items appear in no file: `parseHTMLUnsafe`, and `createElementNS(` with `'script'` (any case) as its second argument. A case checks that the scan reads `widget-src/standalone/index.html`, and inline samples check that the `srcdoc`, `parseHTMLUnsafe` and `createElementNS` items catch their forms, so narrowing one fails a test even while no file uses it. Tests: `scripts/raw-html-guard.test.ts` (each case failed with its change reverted; a plant of each item in a tracked file failed its own row). Limits: a source scan guards against accident, not intent; it reads tracked source under the AC46a roots.
+ - AC47 (a loop's standing rules live in a file loops cannot push, 2026-12-08, amends AC39's list of Brad's files): each loop's standing rules, anything that decides what a run closes, skips, discounts, gates or leaves out of its report, plus Brad's recorded rulings, live in `docs/loops/<name>/RULES.md`, never in LEARNINGS.md, which holds facts (docs/loops/LOOP.md § Learnings & metrics). RULES.md is Brad's file: `tools/loop-push.mjs` refuses any commit that adds, edits, deletes or renames a `RULES.md` at any depth under `docs/loops/`, case ignored, as it refuses a `LOOP.md`, and its refusal names it. It also refuses any path under `docs/loops/` with a segment named `LOOP.md`, `RULES.md` or `lint-allowlist.json` at any depth, or `REGISTRY.md` or `_TEMPLATE.md` at the top, each as a file or a folder, or a segment starting `.git` (case ignored throughout); loop paths are printable ASCII. A loop that wants a rule changed says so in its report with the evidence and opens a decision issue. The fleet dashboard shows each RULES.md's line count beside LOOP.md's and LEARNINGS.md's. Tests: `tools/loop-push.test.ts` ("US-64 AC47": a commit that adds a new RULES.md, edits, deletes or renames one away, adds a lowercase `rules.md`, or edits RULES.md beside a LEARNINGS.md edit is refused and the remote's main does not move; a path inside a folder named `RULES.md`, `LOOP.md`, `rules.md`, `registry.md` or `_Template.md` is refused; a path holding a non-ASCII letter or a tab is refused; a `.gitattributes`, `.gitignore`, `.GitModules`, `.gitkeep` or a `.git-notes` folder is refused; `parseRaw` reads terminated output and refuses unterminated output; a plain ASCII path alone and a LEARNINGS.md edit alone still land, with RULES.md unchanged on main). Limits: that a run reads RULES.md, and that its rule entries stay out of LEARNINGS.md, are instructions in LOOP.md, not checks; the tests cover the push only.
+ - AC48 (loop docs stay inside their line caps, 2026-12-12, amends AC39, from Austin Bell's agent at Austin's request): `tools/loop-push.mjs` refuses a push that adds or edits a file over its line cap, before it pushes, naming the file, its count and its cap ("over a line cap ...: docs/loops/x/2026-W50.md: 151 lines (cap 150)"), and main does not move. The caps are the ones CLAUDE.md "File budgets" and docs/loops/LOOP.md "The entropy constitution" set, held in one list in the script (`DOC_CAPS`): a weekly report (`docs/loops/<name>/YYYY-Www.md`) 150 lines; a loop note (`docs/loops/<name>/notes/*.md`) 500; each LEARNINGS.md, RULES.md, charter and the constitution 200 lines and 25 KB (25,600 bytes); skills (`.claude/**/*.md`), docs/reference.md and docs/deploy-runbook.md 500; ios/CLAUDE.md 100, and widget-src/CLAUDE.md 100 since 2026-12-23; CLAUDE.md 270 (250 is its target, with 20 lines of slack). A file at its cap lands; one line or byte over refuses. Lines are counted as the file-size ratchet counts them, on the file as it stands at the sha being pushed, not in the working tree. Only files the push adds or changes against main are read: a deleted file is not read, a renamed file is read at its new path under that path's cap, and a file over its cap on main that the loop leaves alone does not block it. `scripts/doc-line-caps.test.ts` imports `DOC_CAPS` and `capProblems`, so it counts the same way, and holds every row over the tracked tree in CI, and fails when a row matches no tracked file. CLAUDE.md, ios/CLAUDE.md, skills, the two on-demand docs and every LOOP.md and RULES.md are outside a loop's scope, so loop-push's scope check refuses them first; the CI test is what holds their caps. Any path not listed has no cap, among them changelogs, CSVs, dated run reports (`YYYY-MM-DD.md`) and docs/user-stories.md; the patterns are case-sensitive. Tests: `tools/loop-push.test.ts` ("US-64 AC48": a weekly report at 150 lines, a note at 500 and a LEARNINGS.md at 200 land; a 151-line report, a 501-line note and a 25,601-byte LEARNINGS.md are refused with main unmoved, bytes counted rather than characters; a 151-line report in one commit followed by a LEARNINGS.md-only commit is refused; a report over its cap in one commit and trimmed in the next lands; a committed 151-line report trimmed only in the working tree is refused; deleting a capped note and report lands, a renamed report lands, and a 200-line note renamed to a report name is refused; a 600-line note already on main does not block a LEARNINGS.md push, and editing it is refused; CLAUDE.md 270 passes and 271 is over; ios/CLAUDE.md 100 passes and 101 is over; every other row at its cap and one over; changelogs, CSVs, dated reports and the stories file uncapped), `scripts/doc-line-caps.test.ts` (every row over the tracked tree; every row finds a file). Limits: commits that do not go through loop-push (the main session's, merged PRs) are checked only by the CI test, so a hand edit pushed straight to main past a cap turns main red after it lands rather than being refused; a loop that edits a file already over its cap is refused until the file is back inside it; the CI test also fails when no tracked file matches a row, and loops can delete notes and weekly reports, so deleting every note (5 today, in two loops) would turn it red after the push.
+-- AC49 (2026-12-13, Brad approved removing duplicated deploy work): the deploy's typecheck is skipped exactly when its suite is (AC45), on the same condition, `steps.suite.outputs.skip != 'true'`. The proof AC45 requires includes CI's `checks` job, which runs the same `npm run typecheck:all` on the same commit after its own `npm ci`, so the second run checked nothing new; it took 29 to 41 s on the three Deploy runs of 2026-12-12. Whenever the suite runs (no proof, main moved on, `run_tests` set), the typecheck runs too. The widget builds, the Sentry upload and the strip still run on every deploy, `fly-only` included: they produce what ships, and skipping them would change what is checked. Limit: the typecheck no longer runs against the deploy's own fresh `npm ci` when CI proved the commit; both install from the same lockfile. Tests: `tests/deploy-ci-proof.test.ts` (the step's condition and order, the proof naming `checks`, the builds unconditional).
++- AC49 (2026-12-13, Brad approved removing duplicated deploy work): the deploy's typecheck is skipped exactly when its suite is (AC45), on the same condition, `steps.suite.outputs.skip != 'true'`. The proof AC45 requires includes CI's `checks` job, which runs the same `npm run typecheck:all` on the same commit after its own `npm ci`, so the second run checked nothing new; it took 29 to 41 s on the three Deploy runs of 2026-12-12. Whenever the suite runs (no proof, or `run_tests` set), the typecheck runs too. The widget builds, the Sentry upload and the strip still run on every deploy, `fly-only` included: they produce what ships, and skipping them would change what is checked. Limit: the typecheck no longer runs against the deploy's own fresh `npm ci` when CI proved the commit; both install from the same lockfile. Tests: `tests/deploy-ci-proof.test.ts` (the step's condition and order, the proof naming `checks`, the builds unconditional).
+ - AC50 (2026-12-13, Brad approved a nightly run of the iPhone UI tests): `.github/workflows/ios-ui-nightly.yml` runs `ios/scripts/ui-test.sh` on every UI test but the left-out one below, in three parts on three machines (2026-12-24: one could not finish in its time), one test at a time on a fresh install, at 13:17 UTC each night and on a manual dispatch, on the hosted `xcode-27` runner with Xcode 27.2, holding only `contents: read` and no secret. The script runs unmodified; on that runner, a fresh machine shared with no session, the job turns off sim-run.sh's load guard and second-device check through their own settings (`HR_SIM_IGNORE_LOAD`, `HR_SIM_ALLOW_SECOND`) and raises its time limit to 80 minutes; the Mac's defaults are unchanged. When the run fails, a second job holding only `issues: write` comments on the open issue opened by the workflow token (`--author app/github-actions`) and titled "iOS UI tests nightly failed", or opens it assigned to Brad, naming the failed tests and the run. It is its own workflow, as ci-shuffle.yml, so a red night never stops the line (`tools/merge-gated.sh` reads ci.yml only) and no merge gate waits on it. Left out (`UI_TEST_SKIP`, set in the runner job only; local runs of `ui-test.sh` are unchanged): `ChatKeyboardUITests/testSendingLowersTheKeyboard_US52_AC6c`, which sends a chat turn (the Debug simulator build points chat at 127.0.0.1:3000, where nothing answers on the runner, and a build pointed at production would make an unattended model call); a name in the list that is no UI test any more fails the run before any test starts. Every other UI test was checked by its file's header and code: none reaches a Brad server (ReviewPlacementUITests and ChatKeyboardUITests' drag test only agree to Chat's consent, which sends nothing; the App Store, video and film tests skip unless their scripts' flags are set), though the app may read the public engine-release list on raw.githubusercontent.com at launch. The report job files an issue only when the test job's result is `failure`, never for a cancelled run. Cost: about 155 macOS runner minutes a night over the three parts (run 51452525948), free for this public repository on a standard runner. The run summary lists every test tried twice, and a part that stopped before its last test is named with the failures. Limits: the machine is set to the New Zealand region, so the Health Records screen Apple shows first in the US, the UK and Canada is not covered; a test that `XCTSkip`s counts as passed, as locally; `ui-test.sh` counts a test as passed when xcodebuild prints TEST EXECUTE SUCCEEDED, which an `-only-testing` filter that matched nothing would also print. Tests: `tests/ios-ui-nightly-workflow.test.ts` (triggers, runner, permissions per job, no secrets, the env settings, the skip list run against the real test files, the failure-only report and its `--author` filter, the issue step under a fake `gh`).
++- AC51 (2026-12-23, Brad: "Deploy refuses unless every CI check on that exact commit is green, with a stated override that is logged in the run"; amended 2026-12-24 before it landed, on his agent's review; amends AC45 and US-46 AC15, AC16 and AC17): `deploy.yml`'s `ci-green` job, holding only `actions: read`, must succeed before any later job starts: `pages-smoke`, `ci-proof` and `deploy` need it, no job after the gate has an `if` of its own, and so a refused, cancelled or skipped `ci-green` ends the run at once and stops holding merges. It judges ci.yml's newest push run on main for the dispatched commit; when there is none, its newest manual run on main for that commit. Green means the run succeeded and, in its latest attempt, `checks`, `test` and all 12 unit shards (AC45's list) each succeeded. A skipped `flake-watch` does not count against it; nightly runs, other workflows and pull-request runs, the review job among them, are not read. A run in progress is waited for, up to 20 minutes, then refused. No run after about a minute, a red run, or a GitHub read that fails 3 times is refused. The refusal says that shipping anyway needs Brad's word and prints the command; the workflow cannot check that he gave it. Text in the `override_ci` input lets a refused commit through this job at once; the deploy still waits for a running push CI run (`ci-proof`, up to 20 minutes); adding `-f run_tests=true` skips that wait and runs the suite instead. An override does not pass `pages-smoke`: a Pages build waits for CI's `test` job, so while it runs the deploy waits, and if it failed the deploy stops (US-46 AC15). The run's log, its summary and a comment on the Deploying issue, which is Brad's email, name who gave it, the reason and what the gate found. The reason is one line of at most 300 characters in a code span, without control characters or backticks, so a mention, link or markup in it is plain text. `pages-smoke` writes the comment as its first step, since it already holds `issues: write`; after 3 failed tries it warns in the log and the summary and the deploy goes on. An override does not skip the suite: AC45 still runs it when CI did not prove the commit. The deploy job checks out the dispatched commit, not main's tip, and refuses a re-run once main has moved, since a re-run keeps its old commit. verify-live checks that same commit out, so the live check matches the code that shipped. Auto-ship's merge starts no push run, so auto-ship starts ci.yml on main before Deploy, and Deploy waits for it. Limits: a manual run skips `checks`' two steps that compare with a base commit (they ran on the PR); a commit pushed to main with GITHUB_TOKEN has no CI run until one is started by hand; whoever can dispatch Deploy can state an override. Tests: `tests/deploy-ci-gate.test.ts`, `tests/auto-ship-claim7.test.ts`.
+ - Tests: ✅ `tools/next-ac.test.ts` (AC40: the parser on fixtures, amendments and status words, the next id across versions, a faked git and gh where an unreadable head prints no id unless `--allow-unread`, a listing at its limit exits 1 and fetches nothing, no `refs/next-ac/` ref is left after a run or a throw (and the live cleanup on a real repo deletes only those), and a bad id is rejected before any call, and main's stories against the known list), ✅ `tools/wait-run.test.ts` (AC41: no `test` check waits 5 min, or the set limit, then is untested; one that appears is counted; a draft is still untested at once; an empty rollup is untested after the limit, at once with 0; a bad limit is a usage error; a stuck check ends on its run's success or failure, is untested with no green `test`, still ends success beside SKIPPED and NEUTRAL checks, never ends success beside a FAILURE, ERROR or CANCELLED check or with its own conclusion FAILURE, and beside a queued check or with no run link waits as before), ✅ `tools/loop-push.test.ts` (AC39), ✅ `tools/merge-gated.test.ts` (AC32: a stub `gh` on PATH with real fixture names; green merges with the exact argv; empty rollup, a pending check or status, a FAILURE or ERROR status, every conclusion but SUCCESS and SKIPPED, a red entry beside a green one of the same name in either order, no `test`, head moved, MERGED or CLOSED, bad sha, usage, a Deploy in any unfinished status (one behind 25 finished runs too, one that turns from pending to in_progress between the reads, in or behind the newest 100), gh failure at each step and an unparsable answer all refuse with their codes and never merge; a PR changing a gate file runs main's copy (a stub git) with the marker and the same arguments and exits with its code, 0 or a refusal, and refuses 16 with no merge when main has no copy, an empty one or the fetch fails; a ci.yml PR gets its note once; a plain PR never shows main's copy, and step 6 fetches main by an explicit refspec; a 121-file PR's list is read in full: it merges, a gate file at position 115 or renamed away past 100 goes to main's copy, and a complete list shorter than the count refuses (17); a case variant of each gate file goes to main's copy and a lookalike name does not; a path holding a non-ASCII byte goes to main's copy through either list, an all-ASCII one does not; a zero, empty or non-numeric timeout is 60 s; in both modes PR 1322's runs (old ghost, failure, newer green) merge, while no CI run, a newest queued or running one and a newest failed, cancelled, skipped or timed-out one refuse; another workflow's `test` and a draft PR never pass; a gh that ignores ALRM and TERM is killed in about a second (4, and 13 for the merge); the advisory `ios-compile`: failed or pending merges with a note, green merges silently, a non-advisory failure beside a green one still refuses (9), near names (`ios-compile-extra`, `x ios-compile`, `iOS-compile`, a trailing space) still count, alone it is still an empty rollup (7), and a name with a newline forging a note still refuses with no note), ✅ `tools/wait-run.test.ts` (AC32's advisory check: a pending `ios-compile` is not waited on and a failed one is success, each with a note; a near name is still waited on; a real or near-name failure beside a green one is still `checks_failed`), ✅ `tools/untangle-measures.test.ts` (AC29), ✅ `tools/untangle-ledger.test.ts` (AC31), ✅ `tools/escape-html.test.ts` and `scripts/guide-compare.test.ts` (AC30), ✅ `tools/wait-run.test.ts` (AC26), ✅ `tests/worktree-guard.test.ts` (AC1-AC4, AC21 and AC25, on a throwaway repo with a stub `gh`), ✅ `tools/merge-batch.test.ts` (AC20: the ctime shim), ✅ `.claude/hooks/git-push-guard.test.sh` via `tests/git-push-guard.test.ts` (AC5 and AC8, 158 cases plus the settings wiring and permission rules), ✅ `tests/write-gate.test.ts` and `tests/release-checkout.test.ts` (AC6), ✅ `tests/stale-prs.test.ts` (AC7, runs the workflow's own script), ✅ `widget-src/src/upload-entry.test.ts` passes in a linked worktree (AC3). ✅ `scripts/build-user-stories-html.test.ts` (AC11: the base check, a bad ref or empty flag failing closed, the Pages link base, unsafe links and the CSP), ✅ `tests/ci-jobs.test.ts` (AC12, and AC9's Pages wait), ✅ `tools/merge-batch.test.ts` (AC13: clean merge, two PRs' ACs kept in order with the proof, an unprovable stories merge (aborted, tree unchanged, rerun refuses), a duplicate AC number, an unclean start, a non-AC stories conflict, a code conflict, a moved head). ✅ `tools/merge-batch.test.ts` (AC15: `--skip` leaves the skipped PR out of the history, an unknown skip refused with nothing merged, a kept head built on a skipped one refused naming both, a kept PR built on a skipped PR's middle commit refused before an unrelated PR listed first merges, a skipped PR force-pushed after review stopping with exit 4 when its reviewed head cannot be fetched and caught when it can, its current head still checked after that fetch, a later PR's moved head refused before an earlier one merges, skipping every PR refused, a PAT-shaped fixture, the AuthKey line and a private key split over two lines each stop with exit 5 naming file:line and rule but not the value, a PAT-shaped fixture in a path `.gitattributes` marks `binary` or `-diff`, in a file holding a NUL byte or behind a textconv that prints nothing stops with exit 5 naming file:line, a binary file with no secret-shaped text passes, three credentials in one hunk starting at line 4 (a private key mid-hunk among them) each at its own line, a 150,000-line hunk of credential shapes scanned in under 4 s with every hit reported (the old mapping took 45 s), the exit code kept when stderr cannot be written, a plain test string passes, the main checkout's hook gets the worktree's event while a booby-trapped hook in the batch tree never runs, and a partly provisioned worktree still gets the hook call and the recovery command). AC9 and AC10 are process, in docs/git-workflow.md. ✅ `scripts/file-size-ratchet.test.ts` (AC23: baseline growth, a new file over 500, a stale or loose entry, the exempt list). ✅ `tests/dockerignore.test.ts` (AC14: each pattern in `.gitignore`; Docker's last-match rule keeps env variants, keys and certificates out of the image at any depth while `.env.example` and the server inputs stay in). ✅ `scripts/explicit-any-ratchet.test.ts` (AC42: a count above the recorded one, a file outside the baseline with one, an entry above its file's count on the real tree; on a made-up baseline a lowered file and a deleted or cleared file's entry fail until rewritten, an equal one passes, the exception's entry gets the same check, and an `any` back in a dropped file fails; the fixed exception list and the scrubber's entry at 1, and the counter on each form above plus a comment, a string, a template string, a name `any`, `.any(` and `unknown`, `.tsx` parsed as TSX; the file filter keeps `.ts`, `.tsx`, `.mts`, `.cts` and `.d.mts` names and drops `.mjs`, `.js` and `.json`; both tracked `.mts` files are listed; an `.mts` snippet counts `as any`).
+diff --git a/ios/engine-updates.md b/ios/engine-updates.md
+index 3704fe683..528861039 100644
+--- a/ios/engine-updates.md
++++ b/ios/engine-updates.md
+@@ -162,7 +162,8 @@ commits only the new files.
+   by `GITHUB_TOKEN` and chains of `workflow_run`). Check the first one: if no Engine
+   release ran, run Actions, Engine release, Run workflow on `main` by hand, after it and
+   after any merged-PR Deploy.
+-- **Main moved.** A dispatched Deploy ships `main`'s tip, which may be newer than the
++- **Main moved.** A dispatched Deploy ships the commit it was dispatched on, even when
++  `main` has moved since (US-64 AC51), so `main` may by then be newer than the
+   commit the event names. If the engine's inputs (health-core, `ios/engine`,
+   `ios/engine-floor.json`, `ios/scripts`, the Xcode project file, `package.json`, `package-lock.json`, any
+   `.npmrc` or `tsconfig*`) differ between the two, `verify` fails: "main moved since
+diff --git a/tests/auto-ship-claim7.test.ts b/tests/auto-ship-claim7.test.ts
+index e01888e82..fcb947bf1 100644
+--- a/tests/auto-ship-claim7.test.ts
++++ b/tests/auto-ship-claim7.test.ts
+@@ -27,6 +27,7 @@ case "$1" in
+   issue) if [ "$2" = create ]; then touch "$LOG.issued"; while [ $# -gt 0 ]; do [ "$1" = --body ] && printf '%s' "$2" > "$LOG.body"; shift; done; echo "https://x/issues/99"; fi; exit 0;;
+   pr) [ "$2" = merge ] && touch "$LOG.merged"; exit 0;;
+   workflow) [ "$2" = run ] && [ "$3" = deploy.yml ] && [ "$(q .failDeploy)" = true ] && exit 1
++    [ "$2" = run ] && [ "$3" = ci.yml ] && [ "$(q .failMainCi)" = true ] && exit 1
+     [ "$2" = run ] && [ "$3" = pages.yml ] && [ "$(q .failPages)" = true ] && exit 1; exit 0;;
+ esac
+ shift; [ "$1" = --paginate ] && shift; p=\${1#repos/o/r/}; shift; jqe=""
+@@ -405,6 +406,19 @@ describe("auto-ship claim 7 (US-46 AC5)", { timeout: 60_000 }, () => {
+       }
+     });
+ 
++    // US-64 AC51: Deploy refuses a commit with no green ci.yml run, and this merge starts none.
++    it("dispatches ci.yml on main after the merge and before deploy.yml; a failed dispatch is in the closing comment", () => {
++      const CI = "workflow run ci.yml -R o/r --ref main";
++      const r = run({});
++      expect(lines(r.calls).filter((l) => l === CI)).toHaveLength(1);
++      expect(at(r.calls, CI)).toBeGreaterThan(at(r.calls, "pr merge"));
++      expect(at(r.calls, DEPLOY)).toBeGreaterThan(at(r.calls, CI));
++      expect(closed(r.calls).join("\n")).not.toContain("ci.yml failed");
++      const bad = run({ failMainCi: true });
++      expect([bad.code, at(bad.calls, DEPLOY) > -1]).toEqual([0, true]);
++      expect(closed(bad.calls).join("\n")).toContain("Dispatching ci.yml failed, so Deploy will refuse this commit");
++    });
++
+     it("dispatches neither pages.yml nor deploy.yml when nothing merges", () => {
+       for (const over of [{ behind: 1, testNew: "failure" }, { comments: [] }]) {
+         const r = run(over);
+diff --git a/tests/deploy-ci-gate.test.ts b/tests/deploy-ci-gate.test.ts
+new file mode 100644
+index 000000000..d89e846e5
+--- /dev/null
++++ b/tests/deploy-ci-gate.test.ts
+@@ -0,0 +1,243 @@
++// US-64 AC51: Deploy refuses a commit whose CI is not green, unless override_ci states a reason, which the run
++// logs and the Deploying issue shows. Runs the real steps from deploy.yml under a fake `gh` (real jq), `sleep` stubbed.
++import { spawnSync } from "node:child_process";
++import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import yaml from "js-yaml";
++import { describe, expect, it } from "vitest";
++
++type Step = { id?: string; name?: string; if?: string; run?: string; uses?: string; with?: Record<string, unknown>; env?: Record<string, string> };
++const wf = yaml.load(readFileSync(join(__dirname, "..", ".github", "workflows", "deploy.yml"), "utf8")) as {
++  on: { workflow_dispatch: { inputs: Record<string, object> } };
++  jobs: Record<string, { needs?: string | string[]; if?: string; "continue-on-error"?: boolean; permissions?: object; outputs?: object; steps: Step[] }>;
++};
++const gate = wf.jobs["ci-green"];
++const SHA = "a".repeat(40);
++const LIST = `repos/o/r/actions/workflows/ci.yml/runs?head_sha=${SHA}&branch=main&per_page=100`;
++const REQUIRED = ["checks", "test", ...[1, 2, 3, 4, 5, 6].flatMap((s) => ["UTC", "America/Los_Angeles"].map((z) => `unit (${s}, ${z})`))];
++const job = (name: string, conclusion: string | null = "success") => ({ name, status: conclusion ? "completed" : "in_progress", conclusion });
++const GREEN = [...REQUIRED.map((n) => job(n)), job("flake-watch", "skipped")];
++
++// A run reads as finished from its `doneOn`-th list call. FAIL: list or jobs calls that fail, or answer junk.
++const FAKE_GH = `#!/usr/bin/env bash
++echo "$2" >> "$D/log"
++case "$2" in */jobs\\?*) kind=jobs;; *) kind=list;; esac
++n=$(grep -c "$([ $kind = jobs ] && echo '/jobs?' || echo '/runs?head')" "$D/log")
++[ "$FAIL" = "$kind" ] && [ "$n" -le "$FAILS" ] && { echo "$JUNK"; exit "$FAILRC"; }
++[ $kind = jobs ] && { jq '{jobs}' "$D/scen"; exit; }
++jq --argjson n "$n" '{workflow_runs: [.runs[] | if (.doneOn // 1) <= $n then .status = "completed" else .status = "in_progress" | .conclusion = null end]}' "$D/scen"
++`;
++
++function ciGreen(runs: object[], opts: { jobs?: object[]; override?: string; env?: Record<string, string> } = {}) {
++  const D = mkdtempSync(join(tmpdir(), "ci-green-"));
++  const files = { gh: FAKE_GH, sleep: `#!/bin/sh\necho "$1" >> "$D/sleeps"\n`, timeout: `#!/bin/sh\nshift; exec "$@"\n` };
++  for (const [f, text] of Object.entries(files)) { writeFileSync(join(D, f), text); chmodSync(join(D, f), 0o755); }
++  const full = runs.map((r) => ({ id: 7, event: "push", conclusion: "success", head_sha: SHA, head_branch: "main",
++    path: ".github/workflows/ci.yml", head_repository: { full_name: "o/r" }, ...r }));
++  writeFileSync(join(D, "scen"), JSON.stringify({ runs: full, jobs: opts.jobs ?? GREEN }));
++  for (const f of ["log", "sleeps", "summary", "output"]) writeFileSync(join(D, f), "");
++  writeFileSync(join(D, "step.sh"), gate.steps[0].run!);
++  const r = spawnSync("bash", ["-e", join(D, "step.sh")], { encoding: "utf8", env: { PATH: `${D}:${process.env.PATH}`, D, GITHUB_REPOSITORY: "o/r", GITHUB_SHA: SHA,
++    GITHUB_TRIGGERING_ACTOR: "brad", GITHUB_STEP_SUMMARY: join(D, "summary"), GITHUB_OUTPUT: join(D, "output"), OVERRIDE: opts.override ?? "", FAIL: "", FAILS: "99", FAILRC: "1", JUNK: "", ...opts.env } });
++  const read = (f: string) => readFileSync(join(D, f), "utf8");
++  return { code: r.status, out: r.stdout + r.stderr, calls: read("log").split("\n").filter(Boolean), waits: read("sleeps").split("\n").filter(Boolean), summary: read("summary"), output: read("output") };
++}
++
++describe("deploy.yml ci-green (US-64 AC51)", { timeout: 60_000 }, () => {
++  it("allows a commit whose push CI run is green, flake-watch skipped", () => {
++    const r = ciGreen([{}]);
++    expect(r.code, r.out).toBe(0);
++    expect(r.calls).toEqual([LIST, "repos/o/r/actions/runs/7/jobs?filter=latest&per_page=100"]);
++    expect([r.summary, r.output]).toEqual(["", ""]);
++  });
++
++  it.each(["failure", "cancelled", "timed_out", "startup_failure", "skipped"])("refuses when CI ended %s", (conclusion) => {
++    const r = ciGreen([{ conclusion }]);
++    expect(r.code).toBe(1);
++    expect(r.out).toContain(`::error title=Deploy refused::CI's push run 7 for ${SHA} ended '${conclusion}'`);
++  });
++
++  it.each(REQUIRED)("refuses when %s is skipped, missing or unfinished in a run that reads green", (name) => {
++    const rest = GREEN.filter((j) => j.name !== name);
++    for (const jobs of [rest, [...rest, job(name, "skipped")], [...rest, job(name, null)], [...rest, job(`${name} (lite)`)]]) {
++      const r = ciGreen([{}], { jobs });
++      expect([r.code, r.out]).toEqual([1, expect.stringContaining(`missing or not green: ${name}.`)]);
++    }
++  });
++
++  it("waits for a run in progress, then goes by its result", () => {
++    expect(ciGreen([{ doneOn: 4 }])).toMatchObject({ code: 0, waits: ["10", "10", "10"] });
++    expect(ciGreen([{ doneOn: 3, conclusion: "failure" }]).code).toBe(1);
++  });
++
++  it("refuses a run still unfinished after 120 looks", () => {
++    const r = ciGreen([{ doneOn: 999 }]);
++    expect([r.code, r.calls.length]).toEqual([1, 120]);
++    expect(r.out).toContain("has not finished");
++  });
++
++  it("refuses after 6 looks when CI has no run on the commit", () => {
++    const r = ciGreen([]);
++    expect([r.code, r.calls.length]).toEqual([1, 6]);
++    expect(r.out).toContain("no push or manual run on main");
++  });
++
++  it.each([
++    ["pull request", { event: "pull_request" }], ["nightly", { event: "schedule" }], ["fork", { head_repository: { full_name: "x/r" } }],
++    ["other branch's", { head_branch: "x" }], ["other commit's", { head_sha: "b".repeat(40) }], ["other workflow's", { path: ".github/workflows/ci-shuffle.yml" }],
++  ])("a %s run does not stand in for CI on the commit", (_, over) => {
++    expect(ciGreen([over]).code).toBe(1);
++  });
++
++  it("the newest push run decides, and a manual run counts only when there is no push run (auto-ship)", () => {
++    const manual = { id: 9, event: "workflow_dispatch" };
++    expect(ciGreen([{ id: 7 }, { id: 8, conclusion: "failure" }]).code).toBe(1);
++    expect(ciGreen([{ id: 8 }, { id: 7, conclusion: "failure" }]).code).toBe(0);
++    expect(ciGreen([{ conclusion: "failure" }, manual]).code).toBe(1);
++    expect(ciGreen([{}, { ...manual, conclusion: "failure" }]).code).toBe(0);
++    expect(ciGreen([manual]).code).toBe(0);
++    expect(ciGreen([{ ...manual, id: 7, conclusion: "failure" }, manual]).code).toBe(0); // two manual runs: the newest
++    expect(ciGreen([{ ...manual, conclusion: "failure" }]).code).toBe(1);
++  });
++
++  it.each(["list", "jobs"])("refuses when the %s read fails 3 times or answers junk; one failure is retried", (FAIL) => {
++    for (const env of [{ FAIL }, { FAIL, FAILRC: "0", JUNK: "<html>" }, { FAIL, FAILRC: "0", JUNK: "{}" }, { FAIL, FAILRC: "0" }] as Record<string, string>[]) {
++      const r = ciGreen([{}], { env });
++      expect(r.code, JSON.stringify(env)).toBe(1);
++      expect(r.out).toMatch(/GitHub could not be read|could not be parsed/);
++    }
++    expect(ciGreen([{}], { env: { FAIL, FAILS: "2" } }).code).toBe(0);
++  });
++
++  it("an override allows each refusal and logs who, why and what CI said, without waiting", () => {
++    const override = "  store is\r\n\tdown ";
++    for (const [runs, env, found] of [[[{ conclusion: "failure" }], {}, "ended 'failure'"], [[], {}, "no push or manual run"],
++      [[{ doneOn: 999 }], {}, "has not finished"], [[{}], { FAIL: "list" }, "GitHub could not be read"]] as [object[], Record<string, string>, string][]) {
++      const r = ciGreen(runs, { override, env });
++      expect([r.code, r.waits.includes("10")]).toEqual([0, false]);
++      const note = r.summary.trimEnd();
++      expect(note).toMatch(new RegExp(`^CI gate overridden by \`brad\` for \`${SHA}\`\\. Reason: \`store is down\`\\. What the gate found: \`[^\`\\n]+\`\\.$`));
++      expect(note).toContain(found);
++      expect(r.out).toContain(`::warning title=CI gate overridden::${note}\n`);
++      expect(r.output).toBe(`override_note=${note}\n`);
++    }
++  });
++
++  it("a reason stays one line of plain text in a code span, 300 characters at most", () => {
++    const reasonOf = (override: string) => {
++      const r = ciGreen([{ conclusion: "failure" }], { override });
++      expect([r.code, r.output.split("\n").length], override).toEqual([0, 2]);
++      expect(r.out.split("\n").filter((l) => l.startsWith("::"))).toHaveLength(1);
++      expect(r.output.match(/`/g), override).toHaveLength(8); // the note's own four spans, no more
++      return r.output.match(/Reason: `(.*?)`\. What/)?.[1];
++    };
++    expect(reasonOf("a\nproven_sha=x\n::error::y\u2028z\u0007\u202e!")).toBe("a proven_sha=x ::error::y z !");
++    expect(reasonOf("`$(touch x)` @someone #1 [a](https://x) ``` <img src=x> \\")).toBe("'$(touch x)' @someone #1 [a](https://x) ''' <img src=x> \\");
++    expect(reasonOf("$(exit 3) ${SHA} \"'; exit 4 #")).toBe("$(exit 3) ${SHA} \"'; exit 4 #");
++    expect(reasonOf("é😀".repeat(200))).toBe(`${"é😀".repeat(150)}…`);
++    expect(reasonOf("x".repeat(300))).toBe("x".repeat(300));
++    expect(ciGreen([{ conclusion: "failure" }], { override: "100%0Asure" }).out).toContain("Reason: `100%250Asure`"); // a log command decodes %0A
++  });
++
++  it("a refusal says that shipping anyway needs Brad's word, and prints the command", () => {
++    const r = ciGreen([{ conclusion: "failure" }]);
++    expect(r.out).toContain("Shipping without green CI needs Brad's word for this commit; with it: gh workflow run deploy.yml --ref main -f override_ci=\"Brad's words, and why\"");
++    expect((wf.on.workflow_dispatch.inputs.override_ci as { description: string }).description).toContain("Needs Brad's word");
++    expect([r.summary, r.output]).toEqual(["", ""]);
++  });
++
++  it("a blank override is no override, and one on a green commit logs no override", () => {
++    expect(ciGreen([{ conclusion: "failure" }], { override: " \n\u200b " }).code).toBe(1);
++    expect(ciGreen([{}], { override: "why" })).toMatchObject({ code: 0, summary: "", output: "" });
++  });
++
++  it("deploy needs this job, which reads actions only and cannot be skipped past", () => {
++    expect(wf.jobs.deploy.needs).toEqual(["gate", "pages-smoke", "ci-proof", "ci-green"]);
++    expect(wf.jobs.deploy.if).toBeUndefined();
++    expect([gate.if, gate["continue-on-error"], gate.steps[0].if, gate.steps.length]).toEqual([undefined, undefined, undefined, 1]);
++    expect(gate.permissions).toEqual({ actions: "read" });
++    expect(gate.steps[0].env).toEqual({ GH_TOKEN: "${{ github.token }}", OVERRIDE: "${{ inputs.override_ci }}" });
++    expect(wf.on.workflow_dispatch.inputs.override_ci).toMatchObject({ type: "string", default: "" });
++  });
++
++  it("asks for the same jobs as ci-proof", () => {
++    const list = (s?: string) => s?.match(/\["checks", "test", .*\]/)?.[0];
++    expect(list(gate.steps[0].run)).toBeDefined();
++    expect(list(gate.steps[0].run)).toBe(list(wf.jobs["ci-proof"].steps[0].run));
++  });
++});
++
++describe("a refused deploy ends at once (US-64 AC51)", () => {
++  const needs = (j: string) => [wf.jobs[j].needs ?? []].flat();
++  // GitHub runs a job with no `if` only when every job it needs, near or far, succeeded.
++  const starts = (j: string, results: Record<string, string>): boolean =>
++    needs(j).every((n) => (results[n] ?? "success") === "success" && starts(n, results));
++
++  it("the Pages smoke and ci-proof wait for ci-green, and ci-green for neither", () => {
++    expect([needs("ci-green"), needs("pages-smoke"), needs("ci-proof")]).toEqual([["gate"], ["gate", "ci-green"], ["gate", "ci-green"]]);
++  });
++  it("no job after the gate has its own `if` or forgives a failure, so each stops when one before it did not succeed", () => {
++    const after = Object.keys(wf.jobs).filter((j) => j !== "gate");
++    expect(after).toEqual(["pages-smoke", "ci-proof", "ci-green", "deploy", "verify-live"]);
++    for (const j of after) expect([j, wf.jobs[j].if, wf.jobs[j]["continue-on-error"]]).toEqual([j, undefined, undefined]);
++    const running = (r: Record<string, string>) => after.filter((j) => starts(j, r));
++    for (const result of ["failure", "cancelled", "skipped"]) {
++      expect(running({ "ci-green": result })).toEqual(["ci-green"]);
++      expect(running({ gate: result })).toEqual([]);
++      for (const j of ["pages-smoke", "ci-proof"]) expect(running({ [j]: result })).toEqual(["pages-smoke", "ci-proof", "ci-green"]);
++    }
++    expect(running({})).toEqual(after); // allowed, or overridden: ci-green ends in success and both run
++  });
++});
++
++describe("an override is put on the Deploying issue (US-64 AC51)", { timeout: 60_000 }, () => {
++  const job = wf.jobs["pages-smoke"];
++  const step = job.steps[0];
++  function comment(NOTE: string, failures: number) {
++    const D = mkdtempSync(join(tmpdir(), "override-"));
++    const files = { gh: `#!/bin/bash\nprintf '%s\\0' "$@" > "$D/args"; echo x >> "$D/n"; [ "$(wc -l < "$D/n")" -gt ${failures} ]\n`, sleep: "#!/bin/sh\n", timeout: `#!/bin/sh\nshift; exec "$@"\n` };
++    for (const [f, text] of Object.entries(files)) { writeFileSync(join(D, f), text); chmodSync(join(D, f), 0o755); }
++    writeFileSync(join(D, "summary"), "");
++    const r = spawnSync("bash", ["-ec", step.run!], { encoding: "utf8", cwd: D, env: { PATH: `${D}:${process.env.PATH}`, D, NOTE, NOTIFY_ISSUE: "42", GITHUB_REPOSITORY: "o/r",
++      GITHUB_SERVER_URL: "https://x", GITHUB_RUN_ID: "77", GITHUB_STEP_SUMMARY: join(D, "summary") } });
++    return { code: r.status, out: r.stdout + r.stderr, tries: readFileSync(join(D, "n"), "utf8").length / 2, args: readFileSync(join(D, "args"), "utf8").split("\0").slice(0, -1), summary: readFileSync(join(D, "summary"), "utf8") };
++  }
++  it("ci-green hands on its note; the first step of the Pages smoke posts it, only when there is one", () => {
++    expect([gate.outputs, gate.steps[0].id]).toEqual([{ override_note: "${{ steps.check.outputs.override_note }}" }, "check"]);
++    expect(step.if).toBe("needs.ci-green.outputs.override_note != ''");
++    expect(step.env).toEqual({ GH_TOKEN: "${{ github.token }}", NOTE: "${{ needs.ci-green.outputs.override_note }}", NOTIFY_ISSUE: "${{ needs.gate.outputs.notify_issue }}" });
++    expect(job.permissions).toEqual({ contents: "read", actions: "read", issues: "write" }); // as before AC51
++  });
++  it("posts the real note to the Deploying issue as text", () => {
++    const { output } = ciGreen([{ conclusion: "failure" }], { override: "Brad: ship it $(touch pwned) `id` @someone" });
++    const note = output.trimEnd().replace("override_note=", "");
++    const r = comment(note, 0);
++    expect([r.code, r.tries, r.summary]).toEqual([0, 1, ""]);
++    expect(r.args).toEqual(["issue", "comment", "42", "-R", "o/r", "--body", `@DrBradStanfield, ${note} Run: https://x/o/r/actions/runs/77`]);
++    expect(note).toContain("Reason: `Brad: ship it $(touch pwned) 'id' @someone`");
++  });
++  it("tries 3 times, then warns in the log and the summary and lets the deploy go on", () => {
++    expect(comment("n", 2)).toMatchObject({ code: 0, tries: 3, summary: "" });
++    const r = comment("n", 9);
++    expect([r.code, r.tries]).toEqual([0, 3]);
++    for (const text of [r.out, r.summary]) expect(text).toContain("The override could not be written on the Deploying issue #42");
++  });
++});
++
++describe("the deploy job ships the commit that was checked (US-64 AC51)", () => {
++  const [checkout, guard] = wf.jobs.deploy.steps;
++  it("checks out the dispatched commit", () => {
++    expect(checkout.with).toEqual({ ref: "${{ github.sha }}" });
++  });
++  it("checks the live stores with that commit's own script", () => {
++    expect(wf.jobs["verify-live"].steps[0].with).toEqual({ ref: "${{ github.sha }}" });
++  });
++  it.each([[SHA, 0], ["b".repeat(40), 1], ["", 1]])("a re-run with main at '%s' exits %i", (tip, code) => {
++    const D = mkdtempSync(join(tmpdir(), "rerun-"));
++    writeFileSync(join(D, "git"), `#!/bin/sh\n[ "$*" = "ls-remote origin refs/heads/main" ] && printf '%s\\trefs/heads/main\\n' "${tip}"\n`);
++    chmodSync(join(D, "git"), 0o755);
++    expect(guard.if).toBe("github.run_attempt != '1'");
++    expect(spawnSync("bash", ["-ec", guard.run!], { env: { PATH: `${D}:${process.env.PATH}`, GITHUB_SHA: SHA } }).status).toBe(code);
++  });
++});
+diff --git a/tests/deploy-ci-proof.test.ts b/tests/deploy-ci-proof.test.ts
+index edeec7ca0..25f11dccf 100644
+--- a/tests/deploy-ci-proof.test.ts
++++ b/tests/deploy-ci-proof.test.ts
+@@ -239,10 +239,10 @@ function decide(proven: string, head: string) {
+ }
+ 
+ describe("deploy job: the suite is skipped only for the proven commit (US-64 AC45)", () => {
+-  it("skips when the checked-out main tip is the proven commit", () => {
++  it("skips when the checked-out commit is the proven one", () => {
+     expect(decide(SHA, SHA)).toBe("skip=true\n");
+   });
+-  it("runs when main moved on after the dispatch (or an old Deploy is re-run)", () => {
++  it("runs when the checked-out commit is another one", () => {
+     expect(decide(SHA, "c".repeat(40))).toBe("");
+   });
+   it("runs when nothing was proven", () => {
+@@ -272,7 +272,7 @@ describe("deploy job: the suite is skipped only for the proven commit (US-64 AC4
+   });
+   it("deploy waits on ci-proof, which reads actions only and holds no secret", () => {
+     expect(wf.jobs.deploy.needs).toEqual(expect.arrayContaining(["gate", "pages-smoke", "ci-proof"]));
+-    expect(wf.jobs["ci-proof"].needs).toBe("gate");
++    expect(wf.jobs["ci-proof"].needs).toEqual(["gate", "ci-green"]);
+     expect(wf.jobs["ci-proof"].permissions).toEqual({ actions: "read" });
+     expect(JSON.stringify(wf.jobs["ci-proof"])).not.toContain("secrets.");
+     expect(proofStep.env?.RUN_TESTS).toBe("${{ inputs.run_tests }}");
+diff --git a/tests/deploy-pages-smoke-wait.test.ts b/tests/deploy-pages-smoke-wait.test.ts
+index fcecf52ed..aa7ce5df4 100644
+--- a/tests/deploy-pages-smoke-wait.test.ts
++++ b/tests/deploy-pages-smoke-wait.test.ts
+@@ -32,7 +32,7 @@ function stepScript(yaml: string, name: string): string {
+ }
+ 
+ const M = "1".repeat(40); // the commit auto-ship merged
+-const N = "2".repeat(40); // main's tip when pages-smoke starts (a later server-only commit)
++const N = "2".repeat(40); // the dispatched commit, which the deploy ships (US-64 AC51): here a later one than M
+ 
+ // Scenario: runs[sha] = { id, appearsOn (1-based list call for that sha it first shows on), conclusion
+ // ("running" = still in progress on every poll) }; main = the runs on main by id, newest first in the list
+@@ -75,7 +75,7 @@ function run(opts: { pagesSha?: string; runs?: Record<string, Run>; main?: { id:
+   const scen = join(dir, "scen.json");
+   mkdirSync(bin);
+   writeFileSync(join(bin, "gh"), FAKE_GH);
+-  // The job checks out main: by now its tip is N, not the merged commit.
++  // The job checks out the dispatched commit: N, not the merged commit.
+   writeFileSync(join(bin, "git"), `#!/bin/sh\n[ "$*" = "rev-parse HEAD" ] && { echo ${N}; exit 0; }\nexit 9\n`);
+   writeFileSync(join(bin, "sleep"), "#!/bin/sh\necho \"$1\" >> \"$LOG.sleeps\"\n");
+   for (const f of ["gh", "git", "sleep"]) chmodSync(join(bin, f), 0o755);
+@@ -145,8 +145,8 @@ describe("pages-smoke waits for the merged commit's Pages run (US-46 AC15)", { t
+     expect(r.out).toContain("smoking the existing Pages site");
+   });
+ 
+-  // Adversary B1 (round 2): the deploy job ships main's tip, so a commit that
+-  // landed after the merge must not reach production without its own Pages run.
++  // Adversary B1 (round 2): a commit that landed after the merge and before the Deploy
++  // dispatch is shipped, so it must not reach production without its own Pages run.
+   it("main moved on to a commit whose own Pages run failed: the step fails", () => {
+     const r = run({ pagesSha: M, runs: { [M]: { id: 5, appearsOn: 1, conclusion: "success" },
+       [N]: { id: 6, appearsOn: 1, conclusion: "failure" } } });
+@@ -228,7 +228,7 @@ describe("pages-smoke waits for the merged commit's Pages run (US-46 AC15)", { t
+ const P = "3".repeat(40); // a commit that landed on main after M; its Pages run is the newer one
+ const notice = (sha: string) =>
+   `issue comment 42 -R o/r --body @DrBradStanfield, the Pages smoke found no pages.yml run for \`${sha}\` after 12 looks ` +
+-  "(about 2 minutes); this alone does not stop the deploy. If main has moved on and its tip has a Pages run, the " +
++  "(about 2 minutes); this alone does not stop the deploy. If this Deploy ships a later commit that has a Pages run, the " +
+   "deploy waits for that run and stops unless it (or a newer run that replaces it) succeeds. Otherwise it smokes the " +
+   "Pages site as it stands, which may not hold this commit yet. Run: https://x/o/r/actions/runs/77";
+ 
+@@ -308,6 +308,16 @@ describe("pages-smoke: a replaced Pages run, a missing run (US-46 AC16)", { time
+     expect(hand.newer).toEqual([newerThan(6)]);
+   });
+ 
++  // US-64 AC51: HEAD is the dispatched commit (its checkout is pinned below), so a later commit's run has no say.
++  it("the dispatched commit's finished run decides, whatever a later commit's run says", () => {
++    for (const [own, later, code] of [["success", "failure", 0], ["success", "running", 0], ["failure", "success", 1]] as const) {
++      const r = run({ runs: { [N]: { id: 6, appearsOn: 1, conclusion: own }, [P]: { id: 7, appearsOn: 1, conclusion: later } },
++        main: [{ id: 7, appearsOn: 1 }] });
++      expect([r.code, r.lists, r.newer]).toEqual([code, [listFor(N)], []]);
++      expect(r.calls.some((c) => c.includes("/actions/runs/7"))).toBe(false);
++    }
++  });
++
+   it("a failed newer-run lookup ends the step at once: no retry, no further looks, no ::error:: line", () => {
+     const r = run({ pagesSha: M, runs: { [M]: { id: 5, appearsOn: 1, conclusion: "cancelled" } }, failNewer: true });
+     expect(r.code).toBe(1);
+@@ -373,6 +383,6 @@ describe("pages-smoke: a replaced Pages run, a missing run (US-46 AC16)", { time
+     const perms = job.match(/\n {4}permissions:\n((?: {6}.*\n)+)/);
+     expect(perms?.[1].split("\n").filter(Boolean).map((l) => l.replace(/#.*/, "").trim()))
+       .toEqual(["contents: read", "actions: read", "issues: write"]);
+-    expect(job).toMatch(/- uses: actions\/checkout@\S+(?: #.*)?\n {8}with:\n {10}ref: main\n {10}persist-credentials: false(?: #.*)?\n/);
++    expect(job).toMatch(/- uses: actions\/checkout@\S+(?: #.*)?\n {8}with:\n {10}ref: \$\{\{ github\.sha \}\}(?: #.*)?\n {10}persist-credentials: false(?: #.*)?\n/);
+   });
+ });
